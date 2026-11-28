@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="es">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>WhatsApp Local — Fase 1</title>
+    <style>
+      body {
+        font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        max-width: 480px;
+        margin: 2rem auto;
+        padding: 0 1rem;
+        color: #1f2937;
+      }
+      #status {
+        font-weight: 600;
+        margin-bottom: 1rem;
+      }
+      #qr-container img {
+        width: 240px;
+        height: 240px;
+        border: 1px solid #e5e7eb;
+        border-radius: 8px;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Servidor Base Activo</h1>
+    <p>Express está sirviendo archivos estáticos desde <code>public/</code>.</p>
+    <div id="status">Estado: esperando conexión con Socket.io...</div>
+    <div id="qr-container"></div>
+
+    <script src="/socket.io/socket.io.js"></script>
+    <script>
+      const statusEl = document.getElementById("status");
+      const qrContainer = document.getElementById("qr-container");
+      const socket = io();
+
+      socket.on("connect", () => {
+        statusEl.textContent = "Estado: conectado al servidor local. Esperando WhatsApp...";
+      });
+
+      socket.on("qr", (qrDataUrl) => {
+        statusEl.textContent = "Estado: escanea el código QR con WhatsApp.";
+        qrContainer.innerHTML = `<img src="${qrDataUrl}" alt="Código QR de WhatsApp" />`;
+      });
+
+      socket.on("status", (payload) => {
+        if (payload?.connected) {
+          statusEl.textContent = "Estado: WhatsApp conectado.";
+          qrContainer.innerHTML = "";
+        } else if (payload?.loggedOut) {
+          statusEl.textContent =
+            "Estado: sesión cerrada. Reinicia el servidor para vincular de nuevo.";
+          qrContainer.innerHTML = "";
+        } else {
+          statusEl.textContent = "Estado: desconectado de WhatsApp.";
+        }
+      });
+    </script>
+  </body>
+</html>
