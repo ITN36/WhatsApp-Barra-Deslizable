@@ -14,13 +14,17 @@ import makeWASocket, {
 import pino from 'pino';
 import QRCode from 'qrcode';
 import {
+  CHATS_PAGE_SIZE,
+  MESSAGES_PAGE_SIZE,
   addMessage,
+  canonicalizeChatId,
   clearStore,
-  getChatMessages,
+  getChatMessagesPage,
   getChats,
-  getInitialState,
+  getChatsPage,
   mapWAStatusToAck,
   markChatAsRead,
+  registerJidAlias,
   selectRecentHistoryMessages,
   updateMessageStatus,
   upsertChats,
@@ -129,11 +133,13 @@ function clearClientActiveChats() {
 }
 
 function emitChatsInit(target = io) {
-  target.emit('chats:init', getInitialState().chats);
+  const { chats, totalChats, hasMore } = getChatsPage(0, CHATS_PAGE_SIZE);
+  target.emit('chats:init', { chats, totalChats, hasMore });
 }
 
 function emitChatsUpdate(target = io) {
-  target.emit('chats:update', getChats());
+  const { chats, totalChats, hasMore } = getChatsPage(0, CHATS_PAGE_SIZE);
+  target.emit('chats:update', { chats, totalChats, hasMore });
 }
 
 function isChatOpenInAnyClient(chatId) {
@@ -306,17 +312,14 @@ function resolveIncomingChatId(waMessage) {
   const primary = key.remoteJid;
   const alt = key.remoteJidAlt;
 
-  // Prioriza JID estándar (@s.whatsapp.net / @g.us) cuando existe alternativa a @lid
-  if (
-    typeof primary === 'string' &&
-    primary.endsWith('@lid') &&
-    typeof alt === 'string' &&
-    alt.endsWith('@s.whatsapp.net')
-  ) {
-    return alt;
+  if (typeof primary === 'string' && typeof alt === 'string') {
+    const unified = registerJidAlias(primary, alt);
+    if (unified) {
+      return unified;
+    }
   }
 
-  return typeof primary === 'string' ? primary : null;
+  return canonicalizeChatId(primary);
 }
 
 function parseIncomingImagePayload(base64Data, fallbackMime = 'image/jpeg') {
@@ -356,9 +359,12 @@ function emitOpenChatHistories() {
   for (const connectedSocket of io.sockets.sockets.values()) {
     const openChatId = connectedSocket.data?.activeChatId;
     if (openChatId) {
+      const page = getChatMessagesPage(openChatId, 0, MESSAGES_PAGE_SIZE);
       connectedSocket.emit('chat:history', {
-        chatId: openChatId,
-        messages: getChatMessages(openChatId),
+        chatId: page.chatId,
+        messages: page.messages,
+        totalMessages: page.totalMessages,
+        hasMore: page.hasMore,
       });
     }
   }
@@ -539,9 +545,22 @@ io.on('connection', (socket) => {
     }
   });
 
+  socket.on('chats:load-more', (payload, ack) => {
+    const offset = Number.parseInt(payload?.offset, 10) || 0;
+    const limit = Number.parseInt(payload?.limit, 10) || CHATS_PAGE_SIZE;
+    const query = typeof payload?.query === 'string' ? payload.query : '';
+
+    const page = getChatsPage(offset, limit, query);
+    socket.emit('chats:more', page);
+    if (typeof ack === 'function') {
+      ack(page);
+    }
+  });
+
   socket.on('chat:select', (payload) => {
-    const chatId = typeof payload === 'string' ? payload : payload?.chatId;
-    if (typeof chatId !== 'string' || !chatId.trim()) {
+    const rawChatId = typeof payload === 'string' ? payload : payload?.chatId;
+    const chatId = canonicalizeChatId(rawChatId);
+    if (!chatId) {
       socket.data.activeChatId = null;
       return;
     }
@@ -553,13 +572,28 @@ io.on('connection', (socket) => {
       markMessagesReadSafely(readKeys);
     }
 
+    const page = getChatMessagesPage(chatId, 0, MESSAGES_PAGE_SIZE);
     socket.emit('chat:history', {
-      chatId,
-      messages: getChatMessages(chatId),
+      chatId: page.chatId,
+      messages: page.messages,
+      totalMessages: page.totalMessages,
+      hasMore: page.hasMore,
     });
 
     if (chat && (hadUnread || readKeys.length > 0)) {
       emitChatsUpdate();
+    }
+  });
+
+  socket.on('chat:load-more-messages', (payload, ack) => {
+    const rawChatId = typeof payload?.chatId === 'string' ? payload.chatId.trim() : '';
+    const offset = Number.parseInt(payload?.offset, 10) || 0;
+    const limit = Number.parseInt(payload?.limit, 10) || MESSAGES_PAGE_SIZE;
+
+    const page = getChatMessagesPage(rawChatId, offset, limit);
+    socket.emit('chat:more-messages', page);
+    if (typeof ack === 'function') {
+      ack(page);
     }
   });
 

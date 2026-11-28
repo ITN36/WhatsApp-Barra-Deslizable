@@ -1,30 +1,34 @@
-export const MAX_MESSAGES_PER_CHAT = 50;
+export const MAX_MESSAGES_PER_CHAT = 200;
+export const CHATS_PAGE_SIZE = 10;
+export const MESSAGES_PAGE_SIZE = 30;
 
 const chatsMap = new Map();
 const messagesMap = new Map();
 const contactsMap = new Map();
 const unreadKeysMap = new Map();
+const jidAliasMap = new Map();
 
 /**
  * Normaliza timestamps de Baileys (number, BigInt o protobuf Long) a milisegundos epoch.
+ * Si no existe un timestamp válido, devuelve 0 (salvo que fallbackNow sea true).
  */
-export function normalizeTimestamp(rawTimestamp) {
+export function normalizeTimestamp(rawTimestamp, { fallbackNow = false } = {}) {
   if (rawTimestamp == null) {
-    return Date.now();
+    return fallbackNow ? Date.now() : 0;
   }
 
   let value = rawTimestamp;
   if (typeof value === 'object') {
     if (typeof value.toNumber === 'function') {
       value = value.toNumber();
-    } else if (typeof value.low === 'number') {
+    } else if (value.low !== undefined) {
       value = value.low;
     }
   }
 
   const numeric = Number(value);
   if (!Number.isFinite(numeric) || numeric <= 0) {
-    return Date.now();
+    return fallbackNow ? Date.now() : 0;
   }
 
   // Baileys suele entregar epoch en segundos; normalizamos a milisegundos.
@@ -32,13 +36,13 @@ export function normalizeTimestamp(rawTimestamp) {
 }
 
 /**
- * Desenvuelve contenedores comunes de Baileys (ephemeralMessage, viewOnceMessage, etc.).
+ * Desenvuelve contenedores comunes de Baileys (ephemeralMessage, viewOnceMessage, editedMessage, deviceSentMessage, etc.).
  */
 export function unwrapWAMessageContent(waMessage) {
-  let content = waMessage?.message;
+  let content = waMessage?.message ?? waMessage;
   let guard = 0;
 
-  while (content && guard < 5) {
+  while (content && typeof content === 'object' && guard < 8) {
     if (content.ephemeralMessage?.message) {
       content = content.ephemeralMessage.message;
     } else if (content.viewOnceMessage?.message) {
@@ -47,19 +51,29 @@ export function unwrapWAMessageContent(waMessage) {
       content = content.viewOnceMessageV2.message;
     } else if (content.viewOnceMessageV2Extension?.message) {
       content = content.viewOnceMessageV2Extension.message;
+    } else if (content.editedMessage?.message?.protocolMessage?.editedMessage) {
+      content = content.editedMessage.message.protocolMessage.editedMessage;
+    } else if (content.editedMessage?.message) {
+      content = content.editedMessage.message;
+    } else if (content.protocolMessage?.editedMessage) {
+      content = content.protocolMessage.editedMessage;
+    } else if (content.deviceSentMessage?.message) {
+      content = content.deviceSentMessage.message;
     } else if (content.documentWithCaptionMessage?.message) {
       content = content.documentWithCaptionMessage.message;
+    } else if (content.associatedChildMessage?.message) {
+      content = content.associatedChildMessage.message;
     } else {
       break;
     }
     guard += 1;
   }
 
-  return content || null;
+  return content && typeof content === 'object' ? content : null;
 }
 
 /**
- * Extrae únicamente texto plano de mensajes Baileys (conversation o extendedTextMessage).
+ * Extrae texto plano de mensajes Baileys (conversation o extendedTextMessage).
  */
 export function extractTextFromWAMessage(waMessage) {
   const content = unwrapWAMessageContent(waMessage);
@@ -136,6 +150,149 @@ function isSupportedChatId(chatId) {
   );
 }
 
+/**
+ * Resuelve alias de JID (@lid -> @s.whatsapp.net) para unificar chats y mensajes.
+ */
+export function canonicalizeChatId(chatId) {
+  if (!isSupportedChatId(chatId)) {
+    return null;
+  }
+
+  let current = chatId;
+  let hops = 0;
+  while (jidAliasMap.has(current) && hops < 4) {
+    const next = jidAliasMap.get(current);
+    if (!next || next === current) {
+      break;
+    }
+    current = next;
+    hops += 1;
+  }
+
+  return current;
+}
+
+function jidPriority(jid) {
+  if (jid.endsWith('@s.whatsapp.net')) return 3;
+  if (jid.endsWith('@g.us')) return 2;
+  if (jid.endsWith('@lid')) return 1;
+  return 0;
+}
+
+function mergeChatEntries(aliasId, canonicalId) {
+  if (aliasId === canonicalId) {
+    return;
+  }
+
+  const aliasMessages = messagesMap.get(aliasId);
+  if (aliasMessages && aliasMessages.length > 0) {
+    let targetMessages = messagesMap.get(canonicalId);
+    if (!targetMessages) {
+      targetMessages = [];
+      messagesMap.set(canonicalId, targetMessages);
+    }
+
+    const existingIds = new Set(targetMessages.map((m) => m.id));
+    for (const msg of aliasMessages) {
+      if (!existingIds.has(msg.id)) {
+        targetMessages.push(msg);
+        existingIds.add(msg.id);
+      }
+    }
+
+    targetMessages.sort((a, b) => a.timestamp - b.timestamp);
+    if (targetMessages.length > MAX_MESSAGES_PER_CHAT) {
+      targetMessages.splice(0, targetMessages.length - MAX_MESSAGES_PER_CHAT);
+    }
+    messagesMap.delete(aliasId);
+  }
+
+  const aliasUnreadKeys = unreadKeysMap.get(aliasId);
+  if (aliasUnreadKeys && aliasUnreadKeys.length > 0) {
+    const targetKeys = unreadKeysMap.get(canonicalId) || [];
+    const keyIds = new Set(targetKeys.map((k) => k.id));
+    for (const key of aliasUnreadKeys) {
+      if (!keyIds.has(key.id)) {
+        targetKeys.push(key);
+        keyIds.add(key.id);
+      }
+    }
+    unreadKeysMap.set(canonicalId, targetKeys);
+    unreadKeysMap.delete(aliasId);
+  }
+
+  const aliasContactName = contactsMap.get(aliasId);
+  if (aliasContactName && !contactsMap.has(canonicalId)) {
+    contactsMap.set(canonicalId, aliasContactName);
+  }
+
+  const aliasChat = chatsMap.get(aliasId);
+  if (aliasChat) {
+    const existingCanonical = chatsMap.get(canonicalId);
+    const mergedMessages = messagesMap.get(canonicalId);
+    const latestMsg =
+      mergedMessages && mergedMessages.length > 0
+        ? mergedMessages[mergedMessages.length - 1]
+        : null;
+
+    const bestTimestamp = Math.max(
+      existingCanonical?.timestamp ?? 0,
+      aliasChat.timestamp ?? 0,
+      latestMsg?.timestamp ?? 0
+    );
+
+    const bestLastMessage =
+      latestMsg
+        ? formatMessagePreview(latestMsg)
+        : (aliasChat.timestamp ?? 0) >= (existingCanonical?.timestamp ?? 0)
+          ? aliasChat.lastMessage || existingCanonical?.lastMessage || ''
+          : existingCanonical?.lastMessage || aliasChat.lastMessage || '';
+
+    const preferredName = !isFallbackName(canonicalId, existingCanonical?.name)
+      ? existingCanonical?.name
+      : !isFallbackName(aliasId, aliasChat.name)
+        ? aliasChat.name
+        : existingCanonical?.name || aliasChat.name;
+
+    chatsMap.set(canonicalId, {
+      id: canonicalId,
+      name: resolveChatName(canonicalId, preferredName, existingCanonical?.name),
+      lastMessage: bestLastMessage,
+      timestamp: bestTimestamp,
+      unreadCount: Math.max(
+        existingCanonical?.unreadCount ?? 0,
+        aliasChat.unreadCount ?? 0
+      ),
+    });
+
+    chatsMap.delete(aliasId);
+  }
+}
+
+/**
+ * Registra un alias entre dos JIDs del mismo contacto (ej. @lid y @s.whatsapp.net) y fusiona datos previos.
+ */
+export function registerJidAlias(jidA, jidB) {
+  if (!isSupportedChatId(jidA) || !isSupportedChatId(jidB) || jidA === jidB) {
+    return null;
+  }
+
+  const resolvedA = canonicalizeChatId(jidA);
+  const resolvedB = canonicalizeChatId(jidB);
+  if (!resolvedA || !resolvedB || resolvedA === resolvedB) {
+    return resolvedA;
+  }
+
+  const [canonical, alias] =
+    jidPriority(resolvedA) >= jidPriority(resolvedB)
+      ? [resolvedA, resolvedB]
+      : [resolvedB, resolvedA];
+
+  jidAliasMap.set(alias, canonical);
+  mergeChatEntries(alias, canonical);
+  return canonical;
+}
+
 function fallbackNameFromJid(chatId) {
   return chatId.split('@')[0] || chatId;
 }
@@ -185,24 +342,43 @@ function formatMessagePreview(message) {
   return message.text || '';
 }
 
+function getLatestStoredMessage(chatId) {
+  const list = messagesMap.get(chatId);
+  if (!list || list.length === 0) {
+    return null;
+  }
+  return list[list.length - 1];
+}
+
 /**
- * Registra o actualiza nombres de contactos (soportando JID estándar y LID de Baileys v7).
+ * Registra o actualiza nombres de contactos y unifica JIDs (@s.whatsapp.net <-> @lid).
  */
 export function upsertContacts(contacts = []) {
   for (const contact of contacts) {
+    const candidateIds = [
+      contact?.id,
+      contact?.phoneNumber,
+      contact?.lid,
+    ].filter((cid) => isSupportedChatId(cid));
+
+    if (candidateIds.length >= 2) {
+      for (let i = 1; i < candidateIds.length; i += 1) {
+        registerJidAlias(candidateIds[0], candidateIds[i]);
+      }
+    }
+
     const displayName =
       contact?.name || contact?.notify || contact?.verifiedName || contact?.subject;
     if (!displayName) {
       continue;
     }
 
-    const candidateIds = [
-      contact?.id,
-      contact?.lid,
-      contact?.phoneNumber,
-    ].filter((cid) => isSupportedChatId(cid));
+    for (const rawId of candidateIds) {
+      const id = canonicalizeChatId(rawId);
+      if (!id) {
+        continue;
+      }
 
-    for (const id of candidateIds) {
       contactsMap.set(id, displayName);
 
       const existingChat = chatsMap.get(id);
@@ -214,19 +390,26 @@ export function upsertContacts(contacts = []) {
 }
 
 /**
- * Extrae el JID más legible/consistente de un mensaje de Baileys.
+ * Extrae y unifica el JID del mensaje (registrando alias si existe remoteJidAlt).
  */
 export function resolveMessageChatId(waMessage) {
   const key = waMessage?.key;
   if (!key) {
     return null;
   }
-  const candidate = key.remoteJid;
-  return isSupportedChatId(candidate) ? candidate : null;
+
+  const primary = key.remoteJid;
+  const alt = key.remoteJidAlt;
+
+  if (isSupportedChatId(primary) && isSupportedChatId(alt)) {
+    return registerJidAlias(primary, alt);
+  }
+
+  return canonicalizeChatId(primary);
 }
 
 /**
- * Agrupa y ordena cronológicamente un lote histórico de mensajes, conservando los últimos 50 por chat.
+ * Agrupa y ordena cronológicamente un lote histórico de mensajes, conservando hasta 200 por chat.
  */
 export function selectRecentHistoryMessages(messages = [], limitPerChat = MAX_MESSAGES_PER_CHAT) {
   const grouped = new Map();
@@ -249,8 +432,8 @@ export function selectRecentHistoryMessages(messages = [], limitPerChat = MAX_ME
   for (const bucket of grouped.values()) {
     bucket.sort(
       (a, b) =>
-        normalizeTimestamp(a.messageTimestamp) -
-        normalizeTimestamp(b.messageTimestamp)
+        normalizeTimestamp(a.messageTimestamp, { fallbackNow: false }) -
+        normalizeTimestamp(b.messageTimestamp, { fallbackNow: false })
     );
     const recentSlice =
       bucket.length > limitPerChat
@@ -261,29 +444,36 @@ export function selectRecentHistoryMessages(messages = [], limitPerChat = MAX_ME
 
   ordered.sort(
     (a, b) =>
-      normalizeTimestamp(a.messageTimestamp) -
-      normalizeTimestamp(b.messageTimestamp)
+      normalizeTimestamp(a.messageTimestamp, { fallbackNow: false }) -
+      normalizeTimestamp(b.messageTimestamp, { fallbackNow: false })
   );
   return ordered;
 }
 
 /**
- * Inserta o actualiza un chat activo en memoria.
+ * Inserta o actualiza un chat activo en memoria calculando su timestamp real (conversationTimestamp vs último mensaje).
  */
 export function upsertChat(chatData) {
-  const id = chatData?.id;
-  if (!isSupportedChatId(id)) {
+  const id = canonicalizeChatId(chatData?.id);
+  if (!id) {
     return null;
   }
 
   const existing = chatsMap.get(id);
+  const latestStored = getLatestStoredMessage(id);
   const incomingName = chatData.name || chatData.subject || chatData.notify;
-  const incomingTimestamp =
-    chatData.timestamp != null
-      ? normalizeTimestamp(chatData.timestamp)
-      : chatData.conversationTimestamp != null
-        ? normalizeTimestamp(chatData.conversationTimestamp)
-        : existing?.timestamp ?? 0;
+
+  const incomingTimestamp = Math.max(
+    normalizeTimestamp(chatData.timestamp, { fallbackNow: false }),
+    normalizeTimestamp(chatData.conversationTimestamp, { fallbackNow: false }),
+    normalizeTimestamp(chatData.lastMsgTimestamp, { fallbackNow: false })
+  );
+
+  const bestTimestamp = Math.max(
+    existing?.timestamp ?? 0,
+    incomingTimestamp,
+    latestStored?.timestamp ?? 0
+  );
 
   const unreadCount =
     typeof chatData.unreadCount === 'number' && chatData.unreadCount >= 0
@@ -294,10 +484,10 @@ export function upsertChat(chatData) {
     id,
     name: resolveChatName(id, incomingName, existing?.name),
     lastMessage:
-      typeof chatData.lastMessage === 'string'
+      typeof chatData.lastMessage === 'string' && chatData.lastMessage.length > 0
         ? chatData.lastMessage
-        : existing?.lastMessage ?? '',
-    timestamp: Math.max(existing?.timestamp ?? 0, incomingTimestamp),
+        : existing?.lastMessage || formatMessagePreview(latestStored) || '',
+    timestamp: bestTimestamp,
     unreadCount,
   };
 
@@ -320,10 +510,11 @@ export function upsertChats(chats = []) {
 }
 
 /**
- * Agrega un mensaje normalizado (texto o imagen) al historial del chat (máximo 50 recientes) y reordena la actividad.
+ * Agrega un mensaje normalizado (texto o imagen) al historial del chat (máximo 200 recientes) y reordena la actividad.
  */
-export function addMessage(chatId, messageData, options = {}) {
-  if (!isSupportedChatId(chatId)) {
+export function addMessage(rawChatId, messageData, options = {}) {
+  const chatId = canonicalizeChatId(rawChatId);
+  if (!chatId) {
     return { added: false, message: null, chat: null };
   }
 
@@ -359,7 +550,7 @@ export function addMessage(chatId, messageData, options = {}) {
     type,
     text,
     ...(type === 'image' ? { mediaUrl, mimetype } : {}),
-    timestamp: normalizeTimestamp(messageData.timestamp),
+    timestamp: normalizeTimestamp(messageData.timestamp, { fallbackNow: true }),
     ...(resolvedStatus ? { status: resolvedStatus } : {}),
   };
 
@@ -413,7 +604,7 @@ export function addMessage(chatId, messageData, options = {}) {
     id: chatId,
     name:
       !fromMe && options.pushName
-        ? existingChat?.name && existingChat.name !== fallbackNameFromJid(chatId)
+        ? existingChat?.name && !isFallbackName(chatId, existingChat.name)
           ? existingChat.name
           : options.pushName
         : existingChat?.name,
@@ -434,8 +625,9 @@ export function addMessage(chatId, messageData, options = {}) {
 /**
  * Actualiza el estado de entrega/lectura de un mensaje en memoria.
  */
-export function updateMessageStatus(chatId, messageId, status) {
-  if (!isSupportedChatId(chatId) || !messageId || !status) {
+export function updateMessageStatus(rawChatId, messageId, status) {
+  const chatId = canonicalizeChatId(rawChatId);
+  if (!chatId || !messageId || !status) {
     return null;
   }
 
@@ -454,19 +646,53 @@ export function updateMessageStatus(chatId, messageId, status) {
 }
 
 /**
- * Devuelve la lista de chats activos ordenados por actividad más reciente.
+ * Devuelve todos los chats ordenados de más reciente a más antiguo (b.timestamp - a.timestamp).
  */
 export function getChats() {
   return Array.from(chatsMap.values())
     .map((chat) => ({ ...chat }))
-    .sort((a, b) => b.timestamp - a.timestamp);
+    .sort((a, b) => {
+      if (b.timestamp !== a.timestamp) {
+        return b.timestamp - a.timestamp;
+      }
+      return (a.name || '').localeCompare(b.name || '');
+    });
 }
 
 /**
- * Devuelve los últimos 50 mensajes almacenados en memoria para un chat.
+ * Devuelve una página de chats ordenados por actividad reciente (10 en 10 por defecto).
  */
-export function getChatMessages(chatId) {
-  if (!isSupportedChatId(chatId)) {
+export function getChatsPage(offset = 0, limit = CHATS_PAGE_SIZE, searchQuery = '') {
+  const safeOffset = Math.max(0, Number.parseInt(offset, 10) || 0);
+  const safeLimit = Math.max(1, Math.min(50, Number.parseInt(limit, 10) || CHATS_PAGE_SIZE));
+  const query = typeof searchQuery === 'string' ? searchQuery.trim().toLowerCase() : '';
+
+  const allChats = getChats();
+  const filtered = query
+    ? allChats.filter((chat) => {
+        const name = (chat.name || '').toLowerCase();
+        const preview = (chat.lastMessage || '').toLowerCase();
+        const id = (chat.id || '').toLowerCase();
+        return name.includes(query) || preview.includes(query) || id.includes(query);
+      })
+    : allChats;
+
+  const page = filtered.slice(safeOffset, safeOffset + safeLimit);
+
+  return {
+    chats: page,
+    offset: safeOffset,
+    totalChats: filtered.length,
+    hasMore: safeOffset + page.length < filtered.length,
+  };
+}
+
+/**
+ * Devuelve todos los mensajes almacenados en memoria para un chat (hasta 200).
+ */
+export function getChatMessages(rawChatId) {
+  const chatId = canonicalizeChatId(rawChatId);
+  if (!chatId) {
     return [];
   }
 
@@ -475,15 +701,57 @@ export function getChatMessages(chatId) {
 }
 
 /**
+ * Devuelve un bloque paginado de mensajes (30 en 30 desde los más recientes hacia los más antiguos).
+ */
+export function getChatMessagesPage(
+  rawChatId,
+  offset = 0,
+  limit = MESSAGES_PAGE_SIZE
+) {
+  const chatId = canonicalizeChatId(rawChatId);
+  const safeOffset = Math.max(0, Number.parseInt(offset, 10) || 0);
+  const safeLimit = Math.max(1, Math.min(100, Number.parseInt(limit, 10) || MESSAGES_PAGE_SIZE));
+
+  if (!chatId) {
+    return {
+      chatId: rawChatId || null,
+      messages: [],
+      offset: safeOffset,
+      totalMessages: 0,
+      hasMore: false,
+    };
+  }
+
+  const list = messagesMap.get(chatId) || [];
+  const total = list.length;
+  const end = Math.max(0, total - safeOffset);
+  const start = Math.max(0, end - safeLimit);
+  const slice = list.slice(start, end).map((msg) => ({ ...msg }));
+
+  return {
+    chatId,
+    messages: slice,
+    offset: safeOffset,
+    totalMessages: total,
+    hasMore: start > 0,
+  };
+}
+
+/**
  * Reinicia el contador de no leídos en memoria al seleccionar un chat y devuelve las claves pendientes de lectura.
  */
-export function markChatAsRead(chatId) {
+export function markChatAsRead(rawChatId) {
+  const chatId = canonicalizeChatId(rawChatId);
+  if (!chatId) {
+    return { chat: null, hadUnread: false, readKeys: [] };
+  }
+
   const existing = chatsMap.get(chatId);
   const readKeys = unreadKeysMap.get(chatId) || [];
   unreadKeysMap.delete(chatId);
 
   if (!existing) {
-    return { chat: null, readKeys };
+    return { chat: null, hadUnread: false, readKeys };
   }
 
   const hadUnread = existing.unreadCount > 0;
@@ -497,12 +765,10 @@ export function markChatAsRead(chatId) {
 }
 
 /**
- * Devuelve el estado inicial para sincronizar un navegador recién conectado.
+ * Devuelve el estado inicial paginado (primeros 10 chats) para sincronizar un navegador recién conectado.
  */
 export function getInitialState() {
-  return {
-    chats: getChats(),
-  };
+  return getChatsPage(0, CHATS_PAGE_SIZE);
 }
 
 /**
@@ -513,4 +779,5 @@ export function clearStore() {
   messagesMap.clear();
   contactsMap.clear();
   unreadKeysMap.clear();
+  jidAliasMap.clear();
 }
