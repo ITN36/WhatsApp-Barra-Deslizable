@@ -1,7 +1,11 @@
 {
   "name": "whatsapp-barra-deslizable",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Cliente web personal de WhatsApp optimizado para pantalla dividida",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ITN36/Whatsapp-Barra-Deslizable.git"
+  },
   "type": "module",
   "main": "server.js",
   "scripts": {

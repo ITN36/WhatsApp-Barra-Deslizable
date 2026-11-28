@@ -8,6 +8,11 @@ auth_info_baileys/
 .env
 .env.*
 
+# Portable Node runtime & self-updater temp files
+runtime/
+.update_tmp/
+.shortcut_created
+
 # Temporary & session artifacts
 *.session
 *.session.json
