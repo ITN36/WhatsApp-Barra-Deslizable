@@ -345,14 +345,21 @@ function appendMessage(msg) {
   scrollMessagesToBottom(true);
 }
 
-function clearActiveChat() {
+function clearActiveChat({ notifyServer = true } = {}) {
+  const hadActiveChat = Boolean(state.selectedChatId);
   state.selectedChatId = null;
+
+  if (notifyServer && hadActiveChat) {
+    socket.emit('chat:select', null);
+  }
+
   elements.activeChatName.textContent = 'Selecciona un chat';
   elements.activeChatSubtitle.textContent = 'Sin conversación activa';
+  elements.messageInput.value = '';
+  autoResizeMessageInput();
   setComposerEnabled(false);
-  renderEmptyMessages(
-    'Selecciona una conversación de la lista para ver sus mensajes recientes.'
-  );
+  renderChatList();
+  renderEmptyMessages('Selecciona un chat para comenzar');
 }
 
 function selectChat(chat) {
@@ -603,6 +610,10 @@ function handlePointerEnd(event) {
   }
 }
 
+function isImageLightboxOpen() {
+  return false;
+}
+
 function handleGlobalKeydown(event) {
   if (!elements.qrOverlay.classList.contains('hidden')) {
     return;
@@ -619,9 +630,24 @@ function handleGlobalKeydown(event) {
     return;
   }
 
-  if (event.key === 'Escape' && isCompactViewport() && !isSidebarCollapsed()) {
-    event.preventDefault();
-    setSidebarCollapsed(true, { persist: true });
+  if (event.key === 'Escape') {
+    if (isImageLightboxOpen()) {
+      return;
+    }
+
+    if (state.selectedChatId) {
+      event.preventDefault();
+      clearActiveChat({ notifyServer: true });
+      if (isCompactViewport()) {
+        setSidebarCollapsed(false, { persist: false });
+      }
+      return;
+    }
+
+    if (isCompactViewport() && !isSidebarCollapsed()) {
+      event.preventDefault();
+      setSidebarCollapsed(true, { persist: true });
+    }
   }
 }
 
