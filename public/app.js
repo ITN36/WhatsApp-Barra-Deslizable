@@ -33,6 +33,20 @@ const state = {
   isCompactViewport: window.innerWidth <= 650,
 };
 
+function toSafeText(value, fallback = '') {
+  if (typeof value === 'string') {
+    return value;
+  }
+  if (value == null) {
+    return fallback;
+  }
+  return String(value);
+}
+
+function isSafeImageDataUrl(value) {
+  return typeof value === 'string' && value.startsWith('data:image/');
+}
+
 function formatTime(timestamp) {
   if (!timestamp) {
     return '';
@@ -44,7 +58,7 @@ function formatTime(timestamp) {
 }
 
 function getInitials(name = '') {
-  const parts = name.trim().split(/\s+/).filter(Boolean);
+  const parts = toSafeText(name).trim().split(/\s+/).filter(Boolean);
   if (parts.length === 0) {
     return '?';
   }
@@ -158,7 +172,7 @@ function renderChatList() {
 
     const nameEl = document.createElement('span');
     nameEl.className = 'chat-item-name';
-    nameEl.textContent = chat.name || chat.id;
+    nameEl.textContent = toSafeText(chat.name || chat.id);
 
     const timeEl = document.createElement('span');
     timeEl.className = 'chat-item-time';
@@ -171,7 +185,8 @@ function renderChatList() {
 
     const previewEl = document.createElement('span');
     previewEl.className = 'chat-item-preview';
-    previewEl.textContent = chat.lastMessage || 'Sin mensajes de texto recientes';
+    previewEl.textContent =
+      toSafeText(chat.lastMessage) || 'Sin mensajes de texto recientes';
 
     bottomRow.appendChild(previewEl);
 
@@ -212,7 +227,7 @@ function createMessageElement(msg) {
 
   const textEl = document.createElement('p');
   textEl.className = 'message-text';
-  textEl.textContent = msg.text;
+  textEl.textContent = toSafeText(msg.text);
 
   const metaEl = document.createElement('div');
   metaEl.className = 'message-meta';
@@ -236,19 +251,24 @@ function createMessageElement(msg) {
   return row;
 }
 
-function updateRenderedMessageAck(targetId, realMessageId, status) {
-  const lookupIds = [targetId, realMessageId].filter(Boolean);
-  let row = null;
-
-  for (const id of lookupIds) {
-    row = elements.messagesContainer.querySelector(
-      `.message-row[data-message-id="${CSS.escape(id)}"]`
-    );
-    if (row) {
-      break;
+function findMessageRowByIds(ids = []) {
+  const targets = new Set(ids.filter(Boolean).map((id) => String(id)));
+  if (targets.size === 0) {
+    return null;
+  }
+  for (const child of elements.messagesContainer.children) {
+    if (
+      child.classList.contains('message-row') &&
+      targets.has(child.dataset.messageId)
+    ) {
+      return child;
     }
   }
+  return null;
+}
 
+function updateRenderedMessageAck(targetId, realMessageId, status) {
+  const row = findMessageRowByIds([targetId, realMessageId]);
   if (!row) {
     return;
   }
@@ -789,6 +809,9 @@ socket.on('connection:state', (payload) => {
 });
 
 socket.on('qr', (qrDataUrl) => {
+  if (!isSafeImageDataUrl(qrDataUrl)) {
+    return;
+  }
   state.connected = false;
   setComposerEnabled(false);
   updateNetworkStatusPill('connecting', 'Esperando QR');
