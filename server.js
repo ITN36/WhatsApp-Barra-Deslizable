@@ -16,8 +16,6 @@ import QRCode from 'qrcode';
 import {
   addMessage,
   clearStore,
-  extractImageFromWAMessage,
-  extractTextFromWAMessage,
   getChatMessages,
   getChats,
   getInitialState,
@@ -156,6 +154,171 @@ function markMessagesReadSafely(keys = []) {
   });
 }
 
+function normalizeTimestamp(ts, { fallbackNow = false } = {}) {
+  if (ts == null) {
+    return fallbackNow ? Date.now() : 0;
+  }
+
+  let raw = ts;
+  if (typeof raw === 'object') {
+    if (typeof raw.toNumber === 'function') {
+      raw = raw.toNumber();
+    } else if (raw.low !== undefined) {
+      raw = raw.low;
+    }
+  }
+
+  const numeric = Number(raw);
+  if (!Number.isFinite(numeric) || numeric <= 0) {
+    return fallbackNow ? Date.now() : 0;
+  }
+
+  // Normaliza segundos Unix (< 1e12) a milisegundos estándar
+  return numeric < 1e12 ? numeric * 1000 : numeric;
+}
+
+function unwrapNestedMessage(rawMessage) {
+  let content = rawMessage?.message ?? rawMessage;
+  let depth = 0;
+
+  while (content && typeof content === 'object' && depth < 8) {
+    if (content.ephemeralMessage?.message) {
+      content = content.ephemeralMessage.message;
+    } else if (content.viewOnceMessage?.message) {
+      content = content.viewOnceMessage.message;
+    } else if (content.viewOnceMessageV2?.message) {
+      content = content.viewOnceMessageV2.message;
+    } else if (content.viewOnceMessageV2Extension?.message) {
+      content = content.viewOnceMessageV2Extension.message;
+    } else if (content.editedMessage?.message?.protocolMessage?.editedMessage) {
+      content = content.editedMessage.message.protocolMessage.editedMessage;
+    } else if (content.editedMessage?.message) {
+      content = content.editedMessage.message;
+    } else if (content.protocolMessage?.editedMessage) {
+      content = content.protocolMessage.editedMessage;
+    } else if (content.deviceSentMessage?.message) {
+      content = content.deviceSentMessage.message;
+    } else if (content.documentWithCaptionMessage?.message) {
+      content = content.documentWithCaptionMessage.message;
+    } else if (content.associatedChildMessage?.message) {
+      content = content.associatedChildMessage.message;
+    } else {
+      break;
+    }
+    depth += 1;
+  }
+
+  return content && typeof content === 'object' ? content : null;
+}
+
+function extractMessageContent(rawMessage) {
+  const content = unwrapNestedMessage(rawMessage);
+  if (!content) {
+    return null;
+  }
+
+  if (typeof content.conversation === 'string' && content.conversation.length > 0) {
+    return { kind: 'text', text: content.conversation };
+  }
+
+  if (
+    typeof content.extendedTextMessage?.text === 'string' &&
+    content.extendedTextMessage.text.length > 0
+  ) {
+    return { kind: 'text', text: content.extendedTextMessage.text };
+  }
+
+  if (content.imageMessage) {
+    const mimetype =
+      typeof content.imageMessage.mimetype === 'string' &&
+      content.imageMessage.mimetype.startsWith('image/')
+        ? content.imageMessage.mimetype
+        : 'image/jpeg';
+    const caption =
+      typeof content.imageMessage.caption === 'string'
+        ? content.imageMessage.caption
+        : '';
+    return {
+      kind: 'image',
+      imageMessage: content.imageMessage,
+      caption,
+      mimetype,
+    };
+  }
+
+  if (content.stickerMessage) {
+    return { kind: 'text', text: '[Sticker]' };
+  }
+
+  if (content.audioMessage) {
+    return {
+      kind: 'text',
+      text: content.audioMessage.ptt ? '[Nota de voz]' : '[Audio]',
+    };
+  }
+
+  if (content.videoMessage) {
+    const caption =
+      typeof content.videoMessage.caption === 'string'
+        ? content.videoMessage.caption.trim()
+        : '';
+    return {
+      kind: 'text',
+      text: caption ? `[Video] ${caption}` : '[Video]',
+    };
+  }
+
+  if (content.documentMessage) {
+    const fileName =
+      typeof content.documentMessage.fileName === 'string'
+        ? content.documentMessage.fileName.trim()
+        : '';
+    return {
+      kind: 'text',
+      text: fileName ? `[Documento] ${fileName}` : '[Documento]',
+    };
+  }
+
+  if (content.locationMessage || content.liveLocationMessage) {
+    return { kind: 'text', text: '[Ubicación]' };
+  }
+
+  if (content.contactMessage || content.contactsArrayMessage) {
+    return { kind: 'text', text: '[Contacto]' };
+  }
+
+  if (
+    content.pollCreationMessage ||
+    content.pollCreationMessageV2 ||
+    content.pollCreationMessageV3
+  ) {
+    return { kind: 'text', text: '[Encuesta]' };
+  }
+
+  return null;
+}
+
+function resolveIncomingChatId(waMessage) {
+  const key = waMessage?.key;
+  if (!key) {
+    return null;
+  }
+  const primary = key.remoteJid;
+  const alt = key.remoteJidAlt;
+
+  // Prioriza JID estándar (@s.whatsapp.net / @g.us) cuando existe alternativa a @lid
+  if (
+    typeof primary === 'string' &&
+    primary.endsWith('@lid') &&
+    typeof alt === 'string' &&
+    alt.endsWith('@s.whatsapp.net')
+  ) {
+    return alt;
+  }
+
+  return typeof primary === 'string' ? primary : null;
+}
+
 function parseIncomingImagePayload(base64Data, fallbackMime = 'image/jpeg') {
   if (typeof base64Data !== 'string' || !base64Data.trim()) {
     return null;
@@ -214,12 +377,20 @@ async function handleIncomingWAMessages(
   let downloadedImagesCount = 0;
 
   for (const msg of messages) {
-    const chatId = msg?.key?.remoteJid;
+    const chatId = resolveIncomingChatId(msg);
     if (!chatId || !msg?.message) {
       continue;
     }
 
+    const extracted = extractMessageContent(msg);
+    if (!extracted) {
+      continue;
+    }
+
     const fromMe = Boolean(msg.key?.fromMe);
+    const messageTimestamp = normalizeTimestamp(msg.messageTimestamp, {
+      fallbackNow: true,
+    });
     const chatIsOpen = isChatOpenInAnyClient(chatId);
     const shouldCountUnread = incrementUnread && !fromMe && !chatIsOpen;
     const baseOptions = {
@@ -229,9 +400,8 @@ async function handleIncomingWAMessages(
     };
 
     let result = { added: false, message: null, chat: null };
-    const imageInfo = extractImageFromWAMessage(msg);
 
-    if (imageInfo) {
+    if (extracted.kind === 'image') {
       let storedAsImage = false;
       if (downloadImages && downloadedImagesCount < maxImageDownloads) {
         try {
@@ -247,17 +417,17 @@ async function handleIncomingWAMessages(
 
           if (Buffer.isBuffer(buffer) && buffer.length > 0 && buffer.length <= MAX_IMAGE_BYTES) {
             downloadedImagesCount += 1;
-            const mediaUrl = `data:${imageInfo.mimetype};base64,${buffer.toString('base64')}`;
+            const mediaUrl = `data:${extracted.mimetype};base64,${buffer.toString('base64')}`;
             result = addMessage(
               chatId,
               {
                 id: msg.key?.id,
                 fromMe,
                 type: 'image',
-                text: imageInfo.caption,
+                text: extracted.caption,
                 mediaUrl,
-                mimetype: imageInfo.mimetype,
-                timestamp: msg.messageTimestamp,
+                mimetype: extracted.mimetype,
+                timestamp: messageTimestamp,
                 status: fromMe ? mapWAStatusToAck(msg.status) || 'sent' : undefined,
               },
               baseOptions
@@ -273,8 +443,8 @@ async function handleIncomingWAMessages(
 
       // En historial antiguo si no se pudo descargar la imagen, preserva caption/referencia
       if (!storedAsImage) {
-        const fallbackLabel = imageInfo.caption
-          ? `📷 ${imageInfo.caption}`
+        const fallbackLabel = extracted.caption
+          ? `📷 ${extracted.caption}`
           : '📷 Imagen';
         result = addMessage(
           chatId,
@@ -283,26 +453,21 @@ async function handleIncomingWAMessages(
             fromMe,
             type: 'text',
             text: fallbackLabel,
-            timestamp: msg.messageTimestamp,
+            timestamp: messageTimestamp,
             status: fromMe ? mapWAStatusToAck(msg.status) || 'sent' : undefined,
           },
           baseOptions
         );
       }
     } else {
-      const text = extractTextFromWAMessage(msg);
-      if (!text) {
-        continue;
-      }
-
       result = addMessage(
         chatId,
         {
           id: msg.key?.id,
           fromMe,
           type: 'text',
-          text,
-          timestamp: msg.messageTimestamp,
+          text: extracted.text,
+          timestamp: messageTimestamp,
           status: fromMe ? mapWAStatusToAck(msg.status) || 'sent' : undefined,
         },
         baseOptions
@@ -715,8 +880,17 @@ async function startWhatsApp() {
         return;
       }
 
+      // Acumulativo: nunca sobrescribe chats o mensajes de lotes previos
       upsertContacts(contacts);
-      upsertChats(chats);
+
+      const normalizedChats = chats.map((chat) => ({
+        ...chat,
+        timestamp: normalizeTimestamp(
+          chat?.conversationTimestamp ?? chat?.timestamp,
+          { fallbackNow: false }
+        ),
+      }));
+      upsertChats(normalizedChats);
 
       // Extrae también mensajes embebidos dentro de cada objeto chat si vienen en el lote
       const embeddedMessages = [];
@@ -757,7 +931,15 @@ async function startWhatsApp() {
       return;
     }
 
-    upsertChats(chats);
+    upsertChats(
+      chats.map((chat) => ({
+        ...chat,
+        timestamp: normalizeTimestamp(
+          chat?.conversationTimestamp ?? chat?.timestamp,
+          { fallbackNow: false }
+        ),
+      }))
+    );
     emitChatsUpdate();
   });
 
@@ -766,7 +948,15 @@ async function startWhatsApp() {
       return;
     }
 
-    upsertChats(updates);
+    upsertChats(
+      updates.map((chat) => ({
+        ...chat,
+        timestamp: normalizeTimestamp(
+          chat?.conversationTimestamp ?? chat?.timestamp,
+          { fallbackNow: false }
+        ),
+      }))
+    );
     emitChatsUpdate();
   });
 
@@ -790,6 +980,10 @@ async function startWhatsApp() {
 
   sock.ev.on('messages.upsert', async ({ messages = [], type }) => {
     if (sock !== activeSocket) {
+      return;
+    }
+
+    if (type !== 'notify' && type !== 'append') {
       return;
     }
 
