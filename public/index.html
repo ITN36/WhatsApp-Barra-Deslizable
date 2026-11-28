@@ -3,59 +3,277 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>WhatsApp Local — Fase 1</title>
+    <title>WhatsApp Local — Prueba Fase 2</title>
     <style>
       body {
         font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-        max-width: 480px;
-        margin: 2rem auto;
+        max-width: 900px;
+        margin: 1.5rem auto;
         padding: 0 1rem;
         color: #1f2937;
       }
-      #status {
-        font-weight: 600;
+      header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 1rem;
         margin-bottom: 1rem;
       }
+      #status {
+        font-weight: 600;
+      }
+      button {
+        padding: 0.45rem 0.85rem;
+        cursor: pointer;
+      }
       #qr-container img {
-        width: 240px;
-        height: 240px;
-        border: 1px solid #e5e7eb;
+        width: 220px;
+        height: 220px;
+        border: 1px solid #d1d5db;
         border-radius: 8px;
+        margin: 0.75rem 0;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: 1fr 1.5fr;
+        gap: 1rem;
+        margin-top: 1rem;
+      }
+      .panel {
+        border: 1px solid #d1d5db;
+        border-radius: 8px;
+        padding: 0.75rem;
+      }
+      ul {
+        list-style: none;
+        padding: 0;
+        margin: 0;
+      }
+      #chats-list li {
+        padding: 0.5rem;
+        border-bottom: 1px solid #e5e7eb;
+        cursor: pointer;
+      }
+      #chats-list li.active {
+        background: #eff6ff;
+        font-weight: 600;
+      }
+      #messages-list {
+        max-height: 300px;
+        overflow-y: auto;
+        margin-bottom: 0.75rem;
+      }
+      #messages-list li {
+        padding: 0.35rem 0;
+        border-bottom: 1px dashed #e5e7eb;
+        font-size: 0.92rem;
+      }
+      #send-form {
+        display: flex;
+        gap: 0.5rem;
+      }
+      #message-input {
+        flex: 1;
+        padding: 0.45rem;
+      }
+      .meta {
+        color: #6b7280;
+        font-size: 0.8rem;
       }
     </style>
   </head>
   <body>
-    <h1>Servidor Base Activo</h1>
-    <p>Express está sirviendo archivos estáticos desde <code>public/</code>.</p>
-    <div id="status">Estado: esperando conexión con Socket.io...</div>
+    <header>
+      <div>
+        <h1>Cliente de Prueba — Fase 2</h1>
+        <div id="status">Estado: conectando con Socket.io...</div>
+      </div>
+      <button id="logout-btn" type="button">Cerrar sesión</button>
+    </header>
+
     <div id="qr-container"></div>
+
+    <div class="grid">
+      <section class="panel">
+        <h2>Chats activos (<span id="chats-count">0</span>)</h2>
+        <ul id="chats-list"></ul>
+      </section>
+
+      <section class="panel">
+        <h2 id="active-chat-title">Mensajes (selecciona un chat)</h2>
+        <ul id="messages-list"></ul>
+        <form id="send-form">
+          <input
+            id="message-input"
+            type="text"
+            placeholder="Escribe un mensaje de prueba..."
+            disabled
+          />
+          <button id="send-btn" type="submit" disabled>Enviar</button>
+        </form>
+      </section>
+    </div>
 
     <script src="/socket.io/socket.io.js"></script>
     <script>
       const statusEl = document.getElementById("status");
       const qrContainer = document.getElementById("qr-container");
+      const logoutBtn = document.getElementById("logout-btn");
+      const chatsCountEl = document.getElementById("chats-count");
+      const chatsListEl = document.getElementById("chats-list");
+      const activeChatTitleEl = document.getElementById("active-chat-title");
+      const messagesListEl = document.getElementById("messages-list");
+      const sendForm = document.getElementById("send-form");
+      const messageInput = document.getElementById("message-input");
+      const sendBtn = document.getElementById("send-btn");
+
       const socket = io();
+      let chats = [];
+      let selectedChatId = null;
+
+      function formatTime(ts) {
+        return ts ? new Date(ts).toLocaleTimeString() : "";
+      }
+
+      function renderChats() {
+        chatsCountEl.textContent = String(chats.length);
+        chatsListEl.textContent = "";
+
+        for (const chat of chats) {
+          const li = document.createElement("li");
+          if (chat.id === selectedChatId) {
+            li.className = "active";
+          }
+
+          const title = document.createElement("div");
+          title.textContent =
+            chat.unreadCount > 0
+              ? `${chat.name} (${chat.unreadCount})`
+              : chat.name;
+
+          const preview = document.createElement("div");
+          preview.className = "meta";
+          preview.textContent = `${chat.lastMessage || "(sin mensajes de texto)"} · ${formatTime(chat.timestamp)}`;
+
+          li.append(title, preview);
+          li.addEventListener("click", () => {
+            selectedChatId = chat.id;
+            activeChatTitleEl.textContent = `Chat: ${chat.name}`;
+            messageInput.disabled = false;
+            sendBtn.disabled = false;
+            renderChats();
+            socket.emit("chat:select", chat.id);
+          });
+
+          chatsListEl.appendChild(li);
+        }
+      }
+
+      function appendMessageItem(msg) {
+        const li = document.createElement("li");
+        const sender = msg.fromMe ? "Tú" : "Contacto";
+        li.textContent = `[${formatTime(msg.timestamp)}] ${sender}: ${msg.text}`;
+        messagesListEl.appendChild(li);
+        messagesListEl.scrollTop = messagesListEl.scrollHeight;
+      }
+
+      function renderMessages(messages) {
+        messagesListEl.textContent = "";
+        for (const msg of messages) {
+          appendMessageItem(msg);
+        }
+      }
 
       socket.on("connect", () => {
+        console.log("[socket] conectado:", socket.id);
         statusEl.textContent = "Estado: conectado al servidor local. Esperando WhatsApp...";
       });
 
       socket.on("qr", (qrDataUrl) => {
+        console.log("[socket] qr recibido");
         statusEl.textContent = "Estado: escanea el código QR con WhatsApp.";
-        qrContainer.innerHTML = `<img src="${qrDataUrl}" alt="Código QR de WhatsApp" />`;
+        qrContainer.textContent = "";
+        const img = document.createElement("img");
+        img.src = qrDataUrl;
+        img.alt = "Código QR de WhatsApp";
+        qrContainer.appendChild(img);
       });
 
       socket.on("status", (payload) => {
+        console.log("[socket] status:", payload);
         if (payload?.connected) {
           statusEl.textContent = "Estado: WhatsApp conectado.";
-          qrContainer.innerHTML = "";
+          qrContainer.textContent = "";
+        } else if (payload?.relinking) {
+          statusEl.textContent =
+            payload.message || "Estado: cerrando sesión y generando nuevo QR...";
+          qrContainer.textContent = "";
         } else if (payload?.loggedOut) {
           statusEl.textContent =
-            "Estado: sesión cerrada. Reinicia el servidor para vincular de nuevo.";
-          qrContainer.innerHTML = "";
+            payload.message || "Estado: sesión cerrada. Requiere nueva vinculación.";
+          qrContainer.textContent = "";
         } else {
           statusEl.textContent = "Estado: desconectado de WhatsApp.";
         }
+      });
+
+      socket.on("chats:init", (incomingChats) => {
+        console.log("[socket] chats:init:", incomingChats);
+        chats = Array.isArray(incomingChats) ? incomingChats : [];
+        if (selectedChatId && !chats.some((c) => c.id === selectedChatId)) {
+          selectedChatId = null;
+          activeChatTitleEl.textContent = "Mensajes (selecciona un chat)";
+          messagesListEl.textContent = "";
+          messageInput.disabled = true;
+          sendBtn.disabled = true;
+        }
+        renderChats();
+      });
+
+      socket.on("chat:history", ({ chatId, messages }) => {
+        console.log("[socket] chat:history:", chatId, messages);
+        if (chatId === selectedChatId) {
+          renderMessages(Array.isArray(messages) ? messages : []);
+        }
+      });
+
+      socket.on("message:new", ({ chatId, message, chat }) => {
+        console.log("[socket] message:new:", { chatId, message, chat });
+        if (chat) {
+          const idx = chats.findIndex((c) => c.id === chat.id);
+          if (idx >= 0) {
+            chats[idx] = chat;
+          } else {
+            chats.unshift(chat);
+          }
+          chats.sort((a, b) => b.timestamp - a.timestamp);
+          renderChats();
+        }
+        if (chatId === selectedChatId && message) {
+          appendMessageItem(message);
+        }
+      });
+
+      socket.on("message:sent", (result) => {
+        console.log("[socket] message:sent:", result);
+        if (!result?.ok) {
+          statusEl.textContent = `Error al enviar: ${result?.error || "desconocido"}`;
+        }
+      });
+
+      sendForm.addEventListener("submit", (event) => {
+        event.preventDefault();
+        const text = messageInput.value.trim();
+        if (!selectedChatId || !text) {
+          return;
+        }
+        socket.emit("message:send", { chatId: selectedChatId, text });
+        messageInput.value = "";
+      });
+
+      logoutBtn.addEventListener("click", () => {
+        console.log("[socket] solicitando session:logout");
+        socket.emit("session:logout");
       });
     </script>
   </body>
