@@ -189,12 +189,23 @@ function normalizeTimestamp(ts, { fallbackNow = false } = {}) {
   return numeric < 1e12 ? numeric * 1000 : numeric;
 }
 
-function unwrapNestedMessage(rawMessage) {
-  let content = rawMessage?.message ?? rawMessage;
+/**
+ * Desenvuelve recursivamente envolturas Protobuf de Baileys (deviceSentMessage, ephemeralMessage,
+ * viewOnceMessage, viewOnceMessageV2, editedMessage, etc.) devolviendo una copia normalizada
+ * del WAMessage con `message` apuntando directamente al contenido real.
+ */
+function unwrapMessage(rawMsg) {
+  if (!rawMsg || typeof rawMsg !== 'object') {
+    return rawMsg;
+  }
+
+  let content = rawMsg.message ?? rawMsg;
   let depth = 0;
 
-  while (content && typeof content === 'object' && depth < 8) {
-    if (content.ephemeralMessage?.message) {
+  while (content && typeof content === 'object' && depth < 10) {
+    if (content.deviceSentMessage?.message) {
+      content = content.deviceSentMessage.message;
+    } else if (content.ephemeralMessage?.message) {
       content = content.ephemeralMessage.message;
     } else if (content.viewOnceMessage?.message) {
       content = content.viewOnceMessage.message;
@@ -208,38 +219,38 @@ function unwrapNestedMessage(rawMessage) {
       content = content.editedMessage.message;
     } else if (content.protocolMessage?.editedMessage) {
       content = content.protocolMessage.editedMessage;
-    } else if (content.deviceSentMessage?.message) {
-      content = content.deviceSentMessage.message;
     } else if (content.documentWithCaptionMessage?.message) {
       content = content.documentWithCaptionMessage.message;
     } else if (content.associatedChildMessage?.message) {
       content = content.associatedChildMessage.message;
+    } else if (content.groupStatusMessage?.message) {
+      content = content.groupStatusMessage.message;
+    } else if (content.groupStatusMessageV2?.message) {
+      content = content.groupStatusMessageV2.message;
     } else {
       break;
     }
     depth += 1;
   }
 
-  return content && typeof content === 'object' ? content : null;
+  const normalizedContent = content && typeof content === 'object' ? content : null;
+  if ('message' in rawMsg) {
+    return {
+      ...rawMsg,
+      message: normalizedContent,
+    };
+  }
+  return { message: normalizedContent };
 }
 
-function extractMessageContent(rawMessage) {
-  const content = unwrapNestedMessage(rawMessage);
+function extractMessageContent(rawMsg) {
+  const normalized = unwrapMessage(rawMsg);
+  const content = normalized?.message;
   if (!content) {
     return null;
   }
 
-  if (typeof content.conversation === 'string' && content.conversation.length > 0) {
-    return { kind: 'text', text: content.conversation };
-  }
-
-  if (
-    typeof content.extendedTextMessage?.text === 'string' &&
-    content.extendedTextMessage.text.length > 0
-  ) {
-    return { kind: 'text', text: content.extendedTextMessage.text };
-  }
-
+  // Evalúa imageMessage primero para garantizar clasificación obligatoria type: 'image'
   if (content.imageMessage) {
     const mimetype =
       typeof content.imageMessage.mimetype === 'string' &&
@@ -262,6 +273,17 @@ function extractMessageContent(rawMessage) {
       mimetype,
       thumbnailUrl,
     };
+  }
+
+  if (typeof content.conversation === 'string' && content.conversation.length > 0) {
+    return { kind: 'text', text: content.conversation };
+  }
+
+  if (
+    typeof content.extendedTextMessage?.text === 'string' &&
+    content.extendedTextMessage.text.length > 0
+  ) {
+    return { kind: 'text', text: content.extendedTextMessage.text };
   }
 
   if (content.stickerMessage) {
@@ -528,25 +550,30 @@ async function handleIncomingWAMessages(
       continue;
     }
 
-    if (msg.key?.id) {
-      saveRawMessage(chatId, msg.key.id, msg.message);
+    const normalizedMsg = unwrapMessage(msg);
+    if (!normalizedMsg?.message) {
+      continue;
     }
 
-    const extracted = extractMessageContent(msg);
+    if (normalizedMsg.key?.id) {
+      saveRawMessage(chatId, normalizedMsg.key.id, normalizedMsg.message);
+    }
+
+    const extracted = extractMessageContent(normalizedMsg);
     if (!extracted) {
       continue;
     }
 
-    const fromMe = Boolean(msg.key?.fromMe);
-    const messageTimestamp = normalizeTimestamp(msg.messageTimestamp, {
+    const fromMe = Boolean(normalizedMsg.key?.fromMe);
+    const messageTimestamp = normalizeTimestamp(normalizedMsg.messageTimestamp, {
       fallbackNow: true,
     });
     const chatIsOpen = isChatOpenInAnyClient(chatId);
     const shouldCountUnread = incrementUnread && !fromMe && !chatIsOpen;
     const baseOptions = {
-      pushName: msg.pushName,
+      pushName: normalizedMsg.pushName,
       incrementUnread: shouldCountUnread,
-      waKey: msg.key,
+      waKey: normalizedMsg.key,
     };
 
     let result = { added: false, message: null, chat: null };
@@ -554,17 +581,20 @@ async function handleIncomingWAMessages(
     if (extracted.kind === 'image') {
       let resolvedMediaUrl = null;
       let isThumbnail = false;
-      let rawMsgRef = msg;
+      let rawMsgRef = normalizedMsg;
 
       if (downloadImages) {
+        const reuploadRequest = activeSocket
+          ? (message) => activeSocket.updateMediaMessage(message)
+          : undefined;
         try {
           const buffer = await downloadMediaMessage(
-            msg,
+            normalizedMsg,
             'buffer',
             {},
             {
               logger: baileysLogger,
-              reuploadRequest: activeSocket?.updateMediaMessage,
+              reuploadRequest,
             }
           );
 
@@ -574,7 +604,7 @@ async function handleIncomingWAMessages(
           }
         } catch (error) {
           if (emitRealtime) {
-            console.error('[WhatsApp] Error al descargar imagen entrante:', error.message);
+            console.error('[MEDIA FAIL]', `id=${normalizedMsg.key?.id}`, `motivo=${error?.message || String(error)}`);
           }
         }
       }
@@ -587,7 +617,7 @@ async function handleIncomingWAMessages(
       result = addMessage(
         chatId,
         {
-          id: msg.key?.id,
+          id: normalizedMsg.key?.id,
           fromMe,
           type: 'image',
           text: extracted.caption,
@@ -597,7 +627,7 @@ async function handleIncomingWAMessages(
           mediaExpired: false,
           rawMsg: rawMsgRef,
           timestamp: messageTimestamp,
-          status: fromMe ? mapWAStatusToAck(msg.status) || 'sent' : undefined,
+          status: fromMe ? mapWAStatusToAck(normalizedMsg.status) || 'sent' : undefined,
         },
         baseOptions
       );
@@ -605,12 +635,12 @@ async function handleIncomingWAMessages(
       result = addMessage(
         chatId,
         {
-          id: msg.key?.id,
+          id: normalizedMsg.key?.id,
           fromMe,
           type: 'text',
           text: extracted.text,
           timestamp: messageTimestamp,
-          status: fromMe ? mapWAStatusToAck(msg.status) || 'sent' : undefined,
+          status: fromMe ? mapWAStatusToAck(normalizedMsg.status) || 'sent' : undefined,
         },
         baseOptions
       );
