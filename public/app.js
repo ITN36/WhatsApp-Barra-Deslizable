@@ -64,6 +64,7 @@ const state = {
   loadedMessagesCount: 0,
   hasMoreMessages: false,
   isLoadingMoreMessages: false,
+  syncFallbackTimer: null,
   isCompactViewport: window.innerWidth <= 650,
   manualUpdateCheck: false,
   reloadingAfterUpdate: false,
@@ -490,14 +491,41 @@ function renderChatList() {
   }
 }
 
-function renderEmptyMessages(text) {
+function clearSyncFallbackTimer() {
+  if (state.syncFallbackTimer) {
+    clearTimeout(state.syncFallbackTimer);
+    state.syncFallbackTimer = null;
+  }
+}
+
+function renderEmptyMessages(text, { showSyncButton = false } = {}) {
   elements.messagesContainer.textContent = '';
   state.activeMessages = [];
   state.renderedMessageIds.clear();
 
   const emptyEl = document.createElement('div');
   emptyEl.className = 'messages-empty';
-  emptyEl.textContent = text;
+
+  const msgSpan = document.createElement('div');
+  msgSpan.textContent = toSafeText(text);
+  emptyEl.appendChild(msgSpan);
+
+  if (showSyncButton && state.selectedChatId) {
+    const syncBtn = document.createElement('button');
+    syncBtn.type = 'button';
+    syncBtn.className = 'media-retry-btn';
+    syncBtn.style.marginTop = '0.75rem';
+    syncBtn.textContent = '🔄 Sincronizar mensajes';
+    syncBtn.addEventListener('click', () => {
+      if (!state.selectedChatId) {
+        return;
+      }
+      renderEmptyMessages('Cargando mensajes...');
+      socket.emit('chat:sync-history', { chatId: state.selectedChatId });
+    });
+    emptyEl.appendChild(syncBtn);
+  }
+
   elements.messagesContainer.appendChild(emptyEl);
 }
 
@@ -846,10 +874,12 @@ function scrollMessagesToBottom(smooth = true) {
   }
 }
 
-function renderMessages(messages = []) {
+function renderMessages(messages = [], { showSyncButton = true } = {}) {
   if (!Array.isArray(messages) || messages.length === 0) {
     state.loadedMessagesCount = 0;
-    renderEmptyMessages('No hay mensajes recientes en este chat.');
+    renderEmptyMessages('No hay mensajes recientes en este chat.', {
+      showSyncButton,
+    });
     return;
   }
 
@@ -952,6 +982,7 @@ function appendMessage(msg) {
 }
 
 function clearActiveChat({ notifyServer = true } = {}) {
+  clearSyncFallbackTimer();
   const hadActiveChat = Boolean(state.selectedChatId);
   state.selectedChatId = null;
   state.loadedMessagesCount = 0;
@@ -972,6 +1003,7 @@ function clearActiveChat({ notifyServer = true } = {}) {
 }
 
 function selectChat(chat) {
+  clearSyncFallbackTimer();
   if (state.selectedChatId !== chat.id) {
     clearPendingImage();
   }
@@ -985,6 +1017,7 @@ function selectChat(chat) {
     : 'WhatsApp desconectado';
   setComposerEnabled(state.connected);
   renderChatList();
+  renderEmptyMessages('Cargando mensajes...');
   socket.emit('chat:select', chat.id);
 
   // En pantalla dividida (<= 650px), oculta la barra lateral al abrir un chat
@@ -1901,14 +1934,34 @@ socket.on('chats:search-results', (payload) => {
   renderChatList();
 });
 
-socket.on('chat:history', ({ chatId, messages, hasMore, isLiveRefresh }) => {
+socket.on('chat:history', ({ chatId, messages, hasMore, isLiveRefresh, syncing }) => {
   if (chatId !== state.selectedChatId) {
     return;
   }
 
+  clearSyncFallbackTimer();
   const incoming = Array.isArray(messages) ? messages : [];
   state.hasMoreMessages = Boolean(hasMore);
   state.isLoadingMoreMessages = false;
+
+  if (incoming.length === 0) {
+    if (syncing) {
+      renderEmptyMessages('Cargando mensajes...');
+      state.syncFallbackTimer = setTimeout(() => {
+        if (state.selectedChatId === chatId && state.loadedMessagesCount === 0) {
+          renderEmptyMessages('No hay mensajes recientes en este chat.', {
+            showSyncButton: true,
+          });
+        }
+      }, 6000);
+      return;
+    }
+
+    renderEmptyMessages('No hay mensajes recientes en este chat.', {
+      showSyncButton: true,
+    });
+    return;
+  }
 
   if (isLiveRefresh && state.loadedMessagesCount > 0) {
     const container = elements.messagesContainer;
@@ -1927,6 +1980,32 @@ socket.on('chat:history', ({ chatId, messages, hasMore, isLiveRefresh }) => {
   }
 
   renderMessages(incoming);
+});
+
+socket.on('chat:sync-status', ({ chatId, requested, message }) => {
+  if (chatId !== state.selectedChatId || state.loadedMessagesCount > 0) {
+    return;
+  }
+
+  clearSyncFallbackTimer();
+
+  if (requested) {
+    renderEmptyMessages(message || 'Cargando mensajes...');
+    state.syncFallbackTimer = setTimeout(() => {
+      if (state.selectedChatId === chatId && state.loadedMessagesCount === 0) {
+        renderEmptyMessages(
+          'No llegaron mensajes adicionales desde WhatsApp.',
+          { showSyncButton: true }
+        );
+      }
+    }, 6000);
+    return;
+  }
+
+  renderEmptyMessages(
+    message || 'No hay mensajes recientes en este chat.',
+    { showSyncButton: true }
+  );
 });
 
 socket.on('chat:more-messages', ({ chatId, messages, hasMore }) => {

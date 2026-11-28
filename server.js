@@ -23,6 +23,7 @@ import {
   clearStore,
   deleteSessionCache,
   flushSessionCacheSync,
+  getChatHistoryAnchor,
   getChatMessages,
   getChatMessagesPage,
   getChats,
@@ -33,6 +34,7 @@ import {
   markChatAsRead,
   registerJidAlias,
   sanitizeMessageForClient,
+  saveChatHistoryAnchor,
   saveRawMessage,
   searchChats,
   selectRecentHistoryMessages,
@@ -726,6 +728,45 @@ async function hydrateMediaBatch(chatId, messagesBatch = [], { forceRetry = fals
   return hydrated.map(sanitizeMessageForClient);
 }
 
+async function requestOnDemandChatHistory(chatId) {
+  if (!activeSocket || !sessionState.connected) {
+    return {
+      requested: false,
+      message: 'WhatsApp no está conectado actualmente.',
+    };
+  }
+
+  if (typeof activeSocket.fetchMessageHistory !== 'function') {
+    return {
+      requested: false,
+      message: 'Tu versión de Baileys no soporta fetchMessageHistory.',
+    };
+  }
+
+  const anchor = getChatHistoryAnchor(chatId);
+  if (!anchor?.key) {
+    return {
+      requested: false,
+      message:
+        'No hay mensajes previos en caché para este chat (envía o recibe uno, o revincula el QR).',
+    };
+  }
+
+  try {
+    await activeSocket.fetchMessageHistory(50, anchor.key, anchor.timestamp);
+    return {
+      requested: true,
+      message: 'Cargando mensajes desde WhatsApp...',
+    };
+  } catch (err) {
+    console.warn('[SYNC WARN] fetchMessageHistory falló:', err?.message || err);
+    return {
+      requested: false,
+      message: 'No se pudo solicitar el historial en este momento.',
+    };
+  }
+}
+
 async function rehydratePendingMediaForOpenChats() {
   const openChatIds = new Set();
   for (const connectedSocket of io.sockets.sockets.values()) {
@@ -988,16 +1029,70 @@ io.on('connection', (socket) => {
     });
     const hydratedMessages = await hydrateMediaBatch(page.chatId, page.messages);
 
+    let syncing = false;
+    if (hydratedMessages.length === 0) {
+      const syncResult = await requestOnDemandChatHistory(page.chatId);
+      syncing = syncResult.requested;
+    }
+
     socket.emit('chat:history', {
       chatId: page.chatId,
       messages: hydratedMessages,
       totalMessages: page.totalMessages,
       hasMore: page.hasMore,
+      syncing,
     });
 
     if (chat && (hadUnread || readKeys.length > 0)) {
       emitChatsUpdate();
     }
+  });
+
+  socket.on('chat:sync-history', async (payload, ack) => {
+    const rawChatId = typeof payload === 'string' ? payload : payload?.chatId;
+    const chatId = canonicalizeChatId(rawChatId);
+
+    const respond = (status) => {
+      socket.emit('chat:sync-status', status);
+      if (typeof ack === 'function') {
+        ack(status);
+      }
+    };
+
+    if (!chatId) {
+      respond({
+        chatId: rawChatId || null,
+        requested: false,
+        message: 'Chat inválido.',
+      });
+      return;
+    }
+
+    const page = getChatMessagesPage(chatId, 0, MESSAGES_PAGE_SIZE, {
+      includeRaw: true,
+    });
+    if (page.messages.length > 0) {
+      const hydratedMessages = await hydrateMediaBatch(page.chatId, page.messages);
+      socket.emit('chat:history', {
+        chatId: page.chatId,
+        messages: hydratedMessages,
+        totalMessages: page.totalMessages,
+        hasMore: page.hasMore,
+        isLiveRefresh: true,
+      });
+      respond({
+        chatId: page.chatId,
+        requested: false,
+        message: 'Mensajes cargados desde memoria local.',
+      });
+      return;
+    }
+
+    const syncResult = await requestOnDemandChatHistory(chatId);
+    respond({
+      chatId,
+      ...syncResult,
+    });
   });
 
   socket.on('chat:load-more-messages', async (payload, ack) => {
@@ -1429,6 +1524,13 @@ async function startWhatsApp() {
           for (const entry of chat.messages) {
             if (entry?.message) {
               embeddedMessages.push(entry.message);
+              if (entry.message.key) {
+                saveChatHistoryAnchor(
+                  chat.id,
+                  entry.message.key,
+                  entry.message.messageTimestamp
+                );
+              }
             }
           }
         }
