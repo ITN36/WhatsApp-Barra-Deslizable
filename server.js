@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Server } from 'socket.io';
 import makeWASocket, {
+  Browsers,
   DisconnectReason,
   downloadMediaMessage,
   fetchLatestBaileysVersion,
@@ -22,9 +23,11 @@ import {
   getChatMessagesPage,
   getChats,
   getChatsPage,
+  getRawMessage,
   mapWAStatusToAck,
   markChatAsRead,
   registerJidAlias,
+  saveRawMessage,
   selectRecentHistoryMessages,
   updateMessageStatus,
   upsertChats,
@@ -388,6 +391,10 @@ async function handleIncomingWAMessages(
       continue;
     }
 
+    if (msg.key?.id) {
+      saveRawMessage(chatId, msg.key.id, msg.message);
+    }
+
     const extracted = extractMessageContent(msg);
     if (!extracted) {
       continue;
@@ -635,6 +642,9 @@ io.on('connection', (socket) => {
 
     try {
       const sentMsg = await activeSocket.sendMessage(chatId, { text });
+      if (sentMsg?.key?.id) {
+        saveRawMessage(chatId, sentMsg.key.id, sentMsg.message || { conversation: text });
+      }
       const saved = addMessage(chatId, {
         id: sentMsg?.key?.id,
         fromMe: true,
@@ -728,6 +738,14 @@ io.on('connection', (socket) => {
         mimetype: parsed.mimetype,
         caption,
       });
+
+      if (sentMsg?.key?.id) {
+        saveRawMessage(
+          chatId,
+          sentMsg.key.id,
+          sentMsg.message || { conversation: caption || '📷 Imagen' }
+        );
+      }
 
       const saved = addMessage(chatId, {
         id: sentMsg?.key?.id,
@@ -897,9 +915,11 @@ async function startWhatsApp() {
   const sock = createWASocket({
     ...(version ? { version } : {}),
     auth: state,
-    browser: ['Windows', 'Chrome', '120.0.0'],
+    // Nota: Browsers.windows('Chrome') evita el rechazo 428 de WebSubPlatform.WIN32 manteniendo syncFullHistory
+    browser: Browsers.windows('Chrome'),
     syncFullHistory: true,
     shouldSyncHistoryMessage: () => true,
+    getMessage: async (key) => getRawMessage(key?.remoteJid, key?.id),
     logger: baileysLogger,
   });
 
@@ -909,10 +929,14 @@ async function startWhatsApp() {
 
   sock.ev.on(
     'messaging-history.set',
-    async ({ chats = [], contacts = [], messages = [], isLatest }) => {
+    async ({ chats = [], contacts = [], messages = [], isLatest, syncType }) => {
       if (sock !== activeSocket) {
         return;
       }
+
+      console.log(
+        `[SYNC] Lote recibido -> chats: ${chats.length}, contacts: ${contacts.length}, messages: ${messages.length}, syncType: ${syncType ?? 'desconocido'}, isLatest: ${Boolean(isLatest)}`
+      );
 
       // Acumulativo: nunca sobrescribe chats o mensajes de lotes previos
       upsertContacts(contacts);
@@ -950,11 +974,6 @@ async function startWhatsApp() {
         maxImageDownloads: MAX_HISTORY_IMAGE_DOWNLOADS,
       });
 
-      console.log(
-        `[WhatsApp] Historial sincronizado (${chats.length} chats, ${recentBatch.length} mensajes recientes${
-          isLatest ? ', lote final' : ''
-        }).`
-      );
       emitChatsInit();
       emitOpenChatHistories();
     }
@@ -965,6 +984,7 @@ async function startWhatsApp() {
       return;
     }
 
+    console.log(`[SYNC] chats.upsert -> chats: ${chats.length}`);
     upsertChats(
       chats.map((chat) => ({
         ...chat,
@@ -1016,6 +1036,10 @@ async function startWhatsApp() {
     if (sock !== activeSocket) {
       return;
     }
+
+    console.log(
+      `[SYNC] messages.upsert -> type: ${type}, messages: ${messages.length}`
+    );
 
     if (type !== 'notify' && type !== 'append') {
       return;

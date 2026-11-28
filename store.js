@@ -4,6 +4,7 @@ export const MESSAGES_PAGE_SIZE = 30;
 
 const chatsMap = new Map();
 const messagesMap = new Map();
+const rawMessagesMap = new Map();
 const contactsMap = new Map();
 const unreadKeysMap = new Map();
 const jidAliasMap = new Map();
@@ -205,6 +206,21 @@ function mergeChatEntries(aliasId, canonicalId) {
       targetMessages.splice(0, targetMessages.length - MAX_MESSAGES_PER_CHAT);
     }
     messagesMap.delete(aliasId);
+  }
+
+  const aliasRawMap = rawMessagesMap.get(aliasId);
+  if (aliasRawMap && aliasRawMap.size > 0) {
+    let targetRawMap = rawMessagesMap.get(canonicalId);
+    if (!targetRawMap) {
+      targetRawMap = new Map();
+      rawMessagesMap.set(canonicalId, targetRawMap);
+    }
+    for (const [msgId, rawMsg] of aliasRawMap.entries()) {
+      if (!targetRawMap.has(msgId)) {
+        targetRawMap.set(msgId, rawMsg);
+      }
+    }
+    rawMessagesMap.delete(aliasId);
   }
 
   const aliasUnreadKeys = unreadKeysMap.get(aliasId);
@@ -576,7 +592,13 @@ export function addMessage(rawChatId, messageData, options = {}) {
   list.sort((a, b) => a.timestamp - b.timestamp);
 
   if (list.length > MAX_MESSAGES_PER_CHAT) {
-    list.splice(0, list.length - MAX_MESSAGES_PER_CHAT);
+    const evicted = list.splice(0, list.length - MAX_MESSAGES_PER_CHAT);
+    const rawBucket = rawMessagesMap.get(chatId);
+    if (rawBucket) {
+      for (const oldMsg of evicted) {
+        rawBucket.delete(oldMsg.id);
+      }
+    }
   }
 
   const existingChat = chatsMap.get(chatId);
@@ -620,6 +642,53 @@ export function addMessage(rawChatId, messageData, options = {}) {
     message: { ...normalizedMessage },
     chat: updatedChat,
   };
+}
+
+/**
+ * Guarda una referencia ligera del mensaje original para responder a Baileys getMessage(key).
+ */
+export function saveRawMessage(rawChatId, messageId, rawMessageContent) {
+  const chatId = canonicalizeChatId(rawChatId);
+  if (!chatId || !messageId || !rawMessageContent) {
+    return;
+  }
+
+  let bucket = rawMessagesMap.get(chatId);
+  if (!bucket) {
+    bucket = new Map();
+    rawMessagesMap.set(chatId, bucket);
+  }
+
+  bucket.set(messageId, rawMessageContent);
+
+  // Mantiene el tamaño acotado en RAM igual que messagesMap
+  while (bucket.size > MAX_MESSAGES_PER_CHAT) {
+    const oldestKey = bucket.keys().next().value;
+    bucket.delete(oldestKey);
+  }
+}
+
+/**
+ * Devuelve el contenido original del mensaje (o fallback conversation) para descifrado/reintentos de Baileys.
+ */
+export function getRawMessage(rawChatId, messageId) {
+  const chatId = canonicalizeChatId(rawChatId);
+  if (!chatId || !messageId) {
+    return undefined;
+  }
+
+  const bucket = rawMessagesMap.get(chatId);
+  if (bucket?.has(messageId)) {
+    return bucket.get(messageId);
+  }
+
+  const list = messagesMap.get(chatId);
+  const stored = list?.find((msg) => msg.id === messageId);
+  if (stored?.text) {
+    return { conversation: stored.text };
+  }
+
+  return undefined;
 }
 
 /**
@@ -777,6 +846,7 @@ export function getInitialState() {
 export function clearStore() {
   chatsMap.clear();
   messagesMap.clear();
+  rawMessagesMap.clear();
   contactsMap.clear();
   unreadKeysMap.clear();
   jidAliasMap.clear();
