@@ -1,6 +1,22 @@
+import {
+  existsSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
 export const MAX_MESSAGES_PER_CHAT = 200;
 export const CHATS_PAGE_SIZE = 10;
 export const MESSAGES_PAGE_SIZE = 30;
+export const CACHE_MAX_MESSAGES_PER_CHAT = 50;
+export const CACHE_SAVE_DEBOUNCE_MS = 5000;
+export const DEFAULT_CACHE_FILE = path.join(__dirname, 'session_cache.json');
 
 const chatsMap = new Map();
 const messagesMap = new Map();
@@ -8,6 +24,12 @@ const rawMessagesMap = new Map();
 const contactsMap = new Map();
 const unreadKeysMap = new Map();
 const jidAliasMap = new Map();
+const chatAnchorsMap = new Map();
+
+let cacheSaveTimer = null;
+let cacheDirty = false;
+let cacheLoading = false;
+let activeCacheFile = DEFAULT_CACHE_FILE;
 
 /**
  * Normaliza timestamps de Baileys (number, BigInt o protobuf Long) a milisegundos epoch.
@@ -259,6 +281,15 @@ function mergeChatEntries(aliasId, canonicalId) {
     contactsMap.set(canonicalId, aliasContactName);
   }
 
+  const aliasAnchor = chatAnchorsMap.get(aliasId);
+  if (aliasAnchor) {
+    const existingAnchor = chatAnchorsMap.get(canonicalId);
+    if (!existingAnchor || aliasAnchor.timestamp < existingAnchor.timestamp) {
+      chatAnchorsMap.set(canonicalId, aliasAnchor);
+    }
+    chatAnchorsMap.delete(aliasId);
+  }
+
   const aliasChat = chatsMap.get(aliasId);
   if (aliasChat) {
     const existingCanonical = chatsMap.get(canonicalId);
@@ -323,6 +354,7 @@ export function registerJidAlias(jidA, jidB) {
 
   jidAliasMap.set(alias, canonical);
   mergeChatEntries(alias, canonical);
+  scheduleCacheSave();
   return canonical;
 }
 
@@ -419,6 +451,9 @@ export function upsertContacts(contacts = []) {
         existingChat.name = displayName;
       }
     }
+  }
+  if (contacts.length > 0) {
+    scheduleCacheSave();
   }
 }
 
@@ -525,6 +560,7 @@ export function upsertChat(chatData) {
   };
 
   chatsMap.set(id, updated);
+  scheduleCacheSave();
   return { ...updated };
 }
 
@@ -671,6 +707,11 @@ export function addMessage(rawChatId, messageData, options = {}) {
     }
   }
 
+  const cleanAnchorKey = sanitizeWAKey(options.waKey || messageData?.rawMsg?.key);
+  if (cleanAnchorKey) {
+    saveChatHistoryAnchor(chatId, cleanAnchorKey, normalizedMessage.timestamp);
+  }
+
   const updatedChat = upsertChat({
     id: chatId,
     name:
@@ -815,6 +856,7 @@ export function updateMessageStatus(rawChatId, messageId, status) {
   }
 
   target.status = status;
+  scheduleCacheSave();
   return sanitizeMessageForClient(target);
 }
 
@@ -962,11 +1004,340 @@ export function markChatAsRead(rawChatId) {
   const hadUnread = existing.unreadCount > 0;
   existing.unreadCount = 0;
 
+  if (hadUnread) {
+    scheduleCacheSave();
+  }
+
   return {
     chat: { ...existing },
     hadUnread,
     readKeys,
   };
+}
+
+/**
+ * Registra la clave más antigua conocida de un chat como ancla para sock.fetchMessageHistory.
+ */
+export function saveChatHistoryAnchor(rawChatId, rawKey, rawTimestamp) {
+  const chatId = canonicalizeChatId(rawChatId);
+  const cleanKey = sanitizeWAKey(rawKey);
+  const timestamp = normalizeTimestamp(rawTimestamp, { fallbackNow: false });
+
+  if (!chatId || !cleanKey || timestamp <= 0) {
+    return;
+  }
+
+  const existing = chatAnchorsMap.get(chatId);
+  if (!existing || timestamp < existing.timestamp) {
+    chatAnchorsMap.set(chatId, { key: cleanKey, timestamp });
+    scheduleCacheSave();
+  }
+}
+
+/**
+ * Devuelve la clave ancla más antigua conocida para solicitar historial bajo demanda a Baileys.
+ */
+export function getChatHistoryAnchor(rawChatId) {
+  const chatId = canonicalizeChatId(rawChatId);
+  if (!chatId) {
+    return null;
+  }
+
+  const anchor = chatAnchorsMap.get(chatId);
+  if (anchor?.key) {
+    return {
+      key: { ...anchor.key },
+      timestamp: anchor.timestamp,
+    };
+  }
+
+  return null;
+}
+
+function encodeBytesField(val) {
+  if (!val) {
+    return undefined;
+  }
+  if (Buffer.isBuffer(val)) {
+    return { __b64: val.toString('base64') };
+  }
+  if (val instanceof Uint8Array) {
+    return { __b64: Buffer.from(val).toString('base64') };
+  }
+  return undefined;
+}
+
+function decodeBytesField(val) {
+  if (val && typeof val === 'object' && typeof val.__b64 === 'string') {
+    return Buffer.from(val.__b64, 'base64');
+  }
+  return val;
+}
+
+function compactRawMsgForCache(rawMsg) {
+  const img = rawMsg?.message?.imageMessage;
+  if (!rawMsg?.key || !img) {
+    return null;
+  }
+
+  // Conserva únicamente metadatos livianos de descifrado (sin jpegThumbnail ni Data URLs Base64)
+  return {
+    key: sanitizeWAKey(rawMsg.key),
+    messageTimestamp: normalizeTimestamp(rawMsg.messageTimestamp, {
+      fallbackNow: false,
+    }),
+    message: {
+      imageMessage: {
+        url: img.url,
+        directPath: img.directPath,
+        mimetype: img.mimetype,
+        caption: img.caption,
+        fileLength: img.fileLength,
+        mediaKey: encodeBytesField(img.mediaKey),
+        fileSha256: encodeBytesField(img.fileSha256),
+        fileEncSha256: encodeBytesField(img.fileEncSha256),
+      },
+    },
+  };
+}
+
+function restoreCompactRawMsg(cachedRaw) {
+  const img = cachedRaw?.message?.imageMessage;
+  if (!cachedRaw?.key || !img) {
+    return null;
+  }
+
+  return {
+    key: cachedRaw.key,
+    messageTimestamp: cachedRaw.messageTimestamp,
+    message: {
+      imageMessage: {
+        ...img,
+        mediaKey: decodeBytesField(img.mediaKey),
+        fileSha256: decodeBytesField(img.fileSha256),
+        fileEncSha256: decodeBytesField(img.fileEncSha256),
+      },
+    },
+  };
+}
+
+function serializeMessageForCache(msg) {
+  if (!msg) {
+    return null;
+  }
+
+  if (msg.type === 'image') {
+    const compactRaw = compactRawMsgForCache(msg.rawMsg);
+    return {
+      id: msg.id,
+      fromMe: Boolean(msg.fromMe),
+      type: 'image',
+      text: typeof msg.text === 'string' ? msg.text : '',
+      mimetype: msg.mimetype || 'image/jpeg',
+      timestamp: msg.timestamp,
+      mediaExpired: Boolean(msg.mediaExpired),
+      ...(msg.status ? { status: msg.status } : {}),
+      ...(compactRaw ? { rawMsg: compactRaw } : {}),
+    };
+  }
+
+  return {
+    id: msg.id,
+    fromMe: Boolean(msg.fromMe),
+    type: 'text',
+    text: typeof msg.text === 'string' ? msg.text : '',
+    timestamp: msg.timestamp,
+    ...(msg.status ? { status: msg.status } : {}),
+  };
+}
+
+function scheduleCacheSave() {
+  if (cacheLoading) {
+    return;
+  }
+  cacheDirty = true;
+  if (cacheSaveTimer) {
+    return;
+  }
+  cacheSaveTimer = setTimeout(() => {
+    cacheSaveTimer = null;
+    if (cacheDirty) {
+      flushSessionCacheSync(activeCacheFile);
+    }
+  }, CACHE_SAVE_DEBOUNCE_MS);
+  cacheSaveTimer.unref?.();
+}
+
+/**
+ * Escribe de forma atómica el caché liviano en JSON (metadatos de chats + últimos 50 mensajes sin Base64 pesados).
+ */
+export function flushSessionCacheSync(filePath = activeCacheFile) {
+  if (cacheSaveTimer) {
+    clearTimeout(cacheSaveTimer);
+    cacheSaveTimer = null;
+  }
+
+  try {
+    const serializedMessages = {};
+    for (const [chatId, list] of messagesMap.entries()) {
+      const recent =
+        list.length > CACHE_MAX_MESSAGES_PER_CHAT
+          ? list.slice(list.length - CACHE_MAX_MESSAGES_PER_CHAT)
+          : list;
+      const compacted = recent
+        .map(serializeMessageForCache)
+        .filter((item) => item && (item.type === 'text' || item.rawMsg || item.text || item.mediaExpired));
+      if (compacted.length > 0) {
+        serializedMessages[chatId] = compacted;
+      }
+    }
+
+    const payload = {
+      version: 1,
+      savedAt: Date.now(),
+      chats: Array.from(chatsMap.values()),
+      contacts: Array.from(contactsMap.entries()),
+      jidAliases: Array.from(jidAliasMap.entries()),
+      chatAnchors: Array.from(chatAnchorsMap.entries()),
+      messages: serializedMessages,
+    };
+
+    const tmpPath = `${filePath}.tmp`;
+    writeFileSync(tmpPath, JSON.stringify(payload), 'utf8');
+    renameSync(tmpPath, filePath);
+    cacheDirty = false;
+    return true;
+  } catch (error) {
+    console.error('[Cache] Error al guardar session_cache.json:', error.message);
+    return false;
+  }
+}
+
+/**
+ * Carga session_cache.json en memoria RAM al arrancar el servidor.
+ */
+export function loadSessionCache(filePath = DEFAULT_CACHE_FILE) {
+  activeCacheFile = filePath;
+  if (!existsSync(filePath)) {
+    return { loaded: false, chatsCount: 0, messagesCount: 0 };
+  }
+
+  cacheLoading = true;
+  let loadedMessagesCount = 0;
+
+  try {
+    const raw = readFileSync(filePath, 'utf8');
+    const data = JSON.parse(raw);
+
+    if (Array.isArray(data?.jidAliases)) {
+      for (const [alias, canonical] of data.jidAliases) {
+        if (isSupportedChatId(alias) && isSupportedChatId(canonical)) {
+          jidAliasMap.set(alias, canonical);
+        }
+      }
+    }
+
+    if (Array.isArray(data?.contacts)) {
+      for (const [id, name] of data.contacts) {
+        const canonical = canonicalizeChatId(id);
+        if (canonical && typeof name === 'string' && name) {
+          contactsMap.set(canonical, name);
+        }
+      }
+    }
+
+    if (Array.isArray(data?.chatAnchors)) {
+      for (const [id, anchor] of data.chatAnchors) {
+        const canonical = canonicalizeChatId(id);
+        const cleanKey = sanitizeWAKey(anchor?.key);
+        const ts = normalizeTimestamp(anchor?.timestamp, { fallbackNow: false });
+        if (canonical && cleanKey && ts > 0) {
+          chatAnchorsMap.set(canonical, { key: cleanKey, timestamp: ts });
+        }
+      }
+    }
+
+    if (Array.isArray(data?.chats)) {
+      for (const chat of data.chats) {
+        upsertChat(chat);
+      }
+    }
+
+    if (data?.messages && typeof data.messages === 'object') {
+      for (const [rawChatId, list] of Object.entries(data.messages)) {
+        const chatId = canonicalizeChatId(rawChatId);
+        if (!chatId || !Array.isArray(list)) {
+          continue;
+        }
+        for (const msg of list) {
+          if (!msg) {
+            continue;
+          }
+          if (msg.type === 'image') {
+            const restoredRaw = restoreCompactRawMsg(msg.rawMsg);
+            const saved = addMessage(chatId, {
+              id: msg.id,
+              fromMe: msg.fromMe,
+              type: 'image',
+              text: msg.text || '',
+              mediaUrl: null,
+              mimetype: msg.mimetype || 'image/jpeg',
+              isThumbnail: false,
+              mediaExpired: restoredRaw ? Boolean(msg.mediaExpired) : true,
+              rawMsg: restoredRaw,
+              timestamp: msg.timestamp,
+              status: msg.status,
+            });
+            if (saved.added) {
+              loadedMessagesCount += 1;
+            }
+          } else if (msg.text) {
+            const saved = addMessage(chatId, {
+              id: msg.id,
+              fromMe: msg.fromMe,
+              type: 'text',
+              text: msg.text,
+              timestamp: msg.timestamp,
+              status: msg.status,
+            });
+            if (saved.added) {
+              loadedMessagesCount += 1;
+            }
+          }
+        }
+      }
+    }
+
+    cacheDirty = false;
+    return {
+      loaded: true,
+      chatsCount: chatsMap.size,
+      messagesCount: loadedMessagesCount,
+    };
+  } catch (error) {
+    console.warn('[Cache] No se pudo leer session_cache.json:', error.message);
+    return { loaded: false, chatsCount: 0, messagesCount: 0 };
+  } finally {
+    cacheLoading = false;
+  }
+}
+
+/**
+ * Elimina session_cache.json y cancela guardados pendientes (ej. al cerrar sesión).
+ */
+export function deleteSessionCache(filePath = activeCacheFile) {
+  if (cacheSaveTimer) {
+    clearTimeout(cacheSaveTimer);
+    cacheSaveTimer = null;
+  }
+  cacheDirty = false;
+
+  try {
+    rmSync(filePath, { force: true });
+    rmSync(`${filePath}.tmp`, { force: true });
+  } catch (error) {
+    console.error('[Cache] No se pudo eliminar session_cache.json:', error.message);
+  }
 }
 
 /**
@@ -980,10 +1351,16 @@ export function getInitialState() {
  * Limpia completamente la memoria RAM (por ejemplo al cerrar sesión).
  */
 export function clearStore() {
+  if (cacheSaveTimer) {
+    clearTimeout(cacheSaveTimer);
+    cacheSaveTimer = null;
+  }
+  cacheDirty = false;
   chatsMap.clear();
   messagesMap.clear();
   rawMessagesMap.clear();
   contactsMap.clear();
   unreadKeysMap.clear();
   jidAliasMap.clear();
+  chatAnchorsMap.clear();
 }

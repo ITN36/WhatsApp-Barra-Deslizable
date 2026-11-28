@@ -3,6 +3,8 @@ node_modules/
 
 # Baileys local session state (credentials & keys)
 auth_info_baileys/
+session_cache.json
+session_cache.json.tmp
 
 # Environment variables
 .env

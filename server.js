@@ -21,11 +21,14 @@ import {
   attachMediaUrl,
   canonicalizeChatId,
   clearStore,
+  deleteSessionCache,
+  flushSessionCacheSync,
   getChatMessages,
   getChatMessagesPage,
   getChats,
   getChatsPage,
   getRawMessage,
+  loadSessionCache,
   mapWAStatusToAck,
   markChatAsRead,
   registerJidAlias,
@@ -1276,6 +1279,7 @@ io.on('connection', (socket) => {
       clearStore();
       clearClientActiveChats();
       clearAuthState();
+      deleteSessionCache();
 
       sessionState.connected = false;
       sessionState.loggedOut = true;
@@ -1612,6 +1616,7 @@ async function startWhatsApp() {
           '[WhatsApp] Sesión cerrada (loggedOut). Se requiere una nueva vinculación.'
         );
         clearAuthState();
+        deleteSessionCache();
         emitChatsUpdate();
         emitChatsInit();
         emitConnectionState('logged_out', {
@@ -1647,6 +1652,7 @@ function restartServerProcess() {
   }
   isShuttingDown = true;
   console.log('[Actualizador] Reiniciando servidor con la nueva versión...');
+  flushSessionCacheSync();
 
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
@@ -1691,6 +1697,7 @@ function shutdown(signal) {
   }
   isShuttingDown = true;
   console.log(`\n[Servidor] Recibido ${signal}. Cerrando servidor local...`);
+  flushSessionCacheSync();
 
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
@@ -1718,6 +1725,13 @@ function shutdown(signal) {
 
 process.on('SIGINT', () => shutdown('SIGINT'));
 process.on('SIGTERM', () => shutdown('SIGTERM'));
+
+const restoredCache = loadSessionCache();
+if (restoredCache.loaded) {
+  console.log(
+    `[Cache] Restaurados ${restoredCache.chatsCount} chats y ${restoredCache.messagesCount} mensajes desde session_cache.json.`
+  );
+}
 
 httpServer.listen(PORT, HOST, () => {
   console.log(
