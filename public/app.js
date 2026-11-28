@@ -9,6 +9,7 @@ const elements = {
   sidebarChats: document.getElementById('sidebar-chats'),
   chatsCount: document.getElementById('chats-count'),
   chatSearch: document.getElementById('chat-search'),
+  chatListWrapper: document.querySelector('.chat-list-wrapper'),
   chatList: document.getElementById('chat-list'),
   chatListEmpty: document.getElementById('chat-list-empty'),
   btnLogout: document.getElementById('btn-logout'),
@@ -47,9 +48,17 @@ const state = {
   connected: false,
   connectionState: 'connecting',
   chats: [],
+  totalChats: 0,
+  hasMoreChats: false,
+  isLoadingMoreChats: false,
   searchQuery: '',
+  searchResults: null,
+  searchTimer: null,
   selectedChatId: null,
   renderedMessageIds: new Set(),
+  loadedMessagesCount: 0,
+  hasMoreMessages: false,
+  isLoadingMoreMessages: false,
   isCompactViewport: window.innerWidth <= 650,
   manualUpdateCheck: false,
   reloadingAfterUpdate: false,
@@ -247,7 +256,11 @@ function getFilteredChats() {
     return state.chats;
   }
 
-  return state.chats.filter((chat) => {
+  const source = Array.isArray(state.searchResults)
+    ? state.searchResults
+    : state.chats;
+
+  return source.filter((chat) => {
     const name = (chat.name || '').toLowerCase();
     const preview = (chat.lastMessage || '').toLowerCase();
     const id = (chat.id || '').toLowerCase();
@@ -257,7 +270,7 @@ function getFilteredChats() {
 
 function renderChatList() {
   const filtered = getFilteredChats();
-  elements.chatsCount.textContent = String(state.chats.length);
+  elements.chatsCount.textContent = String(state.totalChats || state.chats.length);
   elements.chatList.textContent = '';
 
   if (filtered.length === 0) {
@@ -269,8 +282,14 @@ function renderChatList() {
   }
 
   elements.chatListEmpty.hidden = true;
+  const seenIds = new Set();
 
   for (const chat of filtered) {
+    if (!chat?.id || seenIds.has(chat.id)) {
+      continue;
+    }
+    seenIds.add(chat.id);
+
     const item = document.createElement('li');
     item.className = 'chat-item';
     item.setAttribute('role', 'option');
@@ -309,7 +328,7 @@ function renderChatList() {
     const previewEl = document.createElement('span');
     previewEl.className = 'chat-item-preview';
     previewEl.textContent =
-      toSafeText(chat.lastMessage) || 'Sin mensajes de texto recientes';
+      toSafeText(chat.lastMessage) || 'Sin mensajes recientes';
 
     bottomRow.appendChild(previewEl);
 
@@ -443,21 +462,71 @@ function scrollMessagesToBottom(smooth = true) {
 
 function renderMessages(messages = []) {
   if (!Array.isArray(messages) || messages.length === 0) {
-    renderEmptyMessages('No hay mensajes de texto recientes en este chat.');
+    state.loadedMessagesCount = 0;
+    renderEmptyMessages('No hay mensajes recientes en este chat.');
     return;
   }
 
   elements.messagesContainer.textContent = '';
   state.renderedMessageIds.clear();
 
+  const fragment = document.createDocumentFragment();
   for (const msg of messages) {
     if (msg.id) {
+      if (state.renderedMessageIds.has(msg.id)) {
+        continue;
+      }
       state.renderedMessageIds.add(msg.id);
     }
-    elements.messagesContainer.appendChild(createMessageElement(msg));
+    fragment.appendChild(createMessageElement(msg));
   }
 
-  scrollMessagesToBottom(true);
+  elements.messagesContainer.appendChild(fragment);
+  state.loadedMessagesCount = state.renderedMessageIds.size;
+  scrollMessagesToBottom(false);
+}
+
+function prependOlderMessages(olderMessages = []) {
+  if (!Array.isArray(olderMessages) || olderMessages.length === 0) {
+    return;
+  }
+
+  const container = elements.messagesContainer;
+  const oldScrollHeight = container.scrollHeight;
+  const oldScrollTop = container.scrollTop;
+
+  const fragment = document.createDocumentFragment();
+  let addedCount = 0;
+
+  for (const msg of olderMessages) {
+    if (!msg) {
+      continue;
+    }
+    if (msg.id) {
+      if (state.renderedMessageIds.has(msg.id)) {
+        continue;
+      }
+      state.renderedMessageIds.add(msg.id);
+    }
+    fragment.appendChild(createMessageElement(msg));
+    addedCount += 1;
+  }
+
+  if (addedCount === 0) {
+    return;
+  }
+
+  const emptyEl = container.querySelector('.messages-empty');
+  if (emptyEl) {
+    emptyEl.remove();
+  }
+
+  container.prepend(fragment);
+  state.loadedMessagesCount += addedCount;
+
+  // Mantiene exactamente la misma posición visual sin saltos bruscos hacia arriba
+  const newScrollHeight = container.scrollHeight;
+  container.scrollTop = oldScrollTop + (newScrollHeight - oldScrollHeight);
 }
 
 function appendMessage(msg) {
@@ -475,12 +544,16 @@ function appendMessage(msg) {
   }
 
   elements.messagesContainer.appendChild(createMessageElement(msg));
+  state.loadedMessagesCount += 1;
   scrollMessagesToBottom(true);
 }
 
 function clearActiveChat({ notifyServer = true } = {}) {
   const hadActiveChat = Boolean(state.selectedChatId);
   state.selectedChatId = null;
+  state.loadedMessagesCount = 0;
+  state.hasMoreMessages = false;
+  state.isLoadingMoreMessages = false;
 
   if (notifyServer && hadActiveChat) {
     socket.emit('chat:select', null);
@@ -500,6 +573,9 @@ function selectChat(chat) {
     clearPendingImage();
   }
   state.selectedChatId = chat.id;
+  state.loadedMessagesCount = 0;
+  state.hasMoreMessages = false;
+  state.isLoadingMoreMessages = false;
   elements.activeChatName.textContent = chat.name || chat.id;
   elements.activeChatSubtitle.textContent = state.connected
     ? 'Conectado en tiempo real'
@@ -838,9 +914,78 @@ elements.appContainer.addEventListener(
   true
 );
 
+function requestMoreChats() {
+  if (
+    state.isLoadingMoreChats ||
+    !state.hasMoreChats ||
+    state.searchQuery.trim()
+  ) {
+    return;
+  }
+  state.isLoadingMoreChats = true;
+  socket.emit('chats:load-more', { offset: state.chats.length });
+}
+
+function handleChatListScroll(event) {
+  const el = event.currentTarget;
+  if (!el) {
+    return;
+  }
+  if (el.scrollTop + el.clientHeight >= el.scrollHeight - 60) {
+    requestMoreChats();
+  }
+}
+
+function handleMessagesScroll() {
+  if (
+    !state.selectedChatId ||
+    !state.hasMoreMessages ||
+    state.isLoadingMoreMessages
+  ) {
+    return;
+  }
+  if (elements.messagesContainer.scrollTop <= 30) {
+    state.isLoadingMoreMessages = true;
+    socket.emit('chat:load-more-messages', {
+      chatId: state.selectedChatId,
+      offset: state.loadedMessagesCount,
+    });
+  }
+}
+
+elements.chatListWrapper?.addEventListener('scroll', handleChatListScroll, {
+  passive: true,
+});
+elements.chatList?.addEventListener('scroll', handleChatListScroll, {
+  passive: true,
+});
+elements.messagesContainer?.addEventListener('scroll', handleMessagesScroll, {
+  passive: true,
+});
+
 elements.chatSearch.addEventListener('input', (event) => {
   state.searchQuery = event.target.value;
+  const trimmed = state.searchQuery.trim();
+
+  if (state.searchTimer) {
+    clearTimeout(state.searchTimer);
+    state.searchTimer = null;
+  }
+
+  if (!trimmed) {
+    state.searchResults = null;
+    renderChatList();
+    return;
+  }
+
   renderChatList();
+
+  // Si hay más chats paginados en RAM, consulta al servidor para buscar en toda la lista
+  if (state.hasMoreChats) {
+    state.searchTimer = setTimeout(() => {
+      socket.emit('chats:load-more', { offset: 0, limit: 30, query: trimmed });
+    }, 180);
+  }
 });
 
 function submitMessage() {
@@ -1010,16 +1155,93 @@ elements.btnDismissUpdate?.addEventListener('click', () => {
 /* ===========================
    Eventos de Socket.io
    =========================== */
-function syncChatListFromServer(incomingChats) {
-  state.chats = Array.isArray(incomingChats) ? incomingChats : [];
+function normalizeChatsPayload(payload) {
+  if (Array.isArray(payload)) {
+    return {
+      chats: payload,
+      totalChats: payload.length,
+      hasMore: false,
+    };
+  }
+  const chats = Array.isArray(payload?.chats) ? payload.chats : [];
+  const totalChats =
+    typeof payload?.totalChats === 'number' ? payload.totalChats : chats.length;
+  const hasMore = Boolean(payload?.hasMore);
+  return { chats, totalChats, hasMore };
+}
 
-  if (
-    state.selectedChatId &&
-    !state.chats.some((chat) => chat.id === state.selectedChatId)
-  ) {
-    clearActiveChat();
+function handleChatsInit(payload) {
+  const { chats, totalChats, hasMore } = normalizeChatsPayload(payload);
+  state.chats = chats;
+  state.totalChats = totalChats;
+  state.hasMoreChats = hasMore;
+  state.isLoadingMoreChats = false;
+
+  if (totalChats === 0 && state.selectedChatId) {
+    clearActiveChat({ notifyServer: false });
   }
 
+  renderChatList();
+}
+
+function handleChatsUpdate(payload) {
+  const { chats, totalChats, hasMore } = normalizeChatsPayload(payload);
+
+  if (totalChats === 0) {
+    state.chats = [];
+    state.totalChats = 0;
+    state.hasMoreChats = false;
+    state.isLoadingMoreChats = false;
+    if (state.selectedChatId) {
+      clearActiveChat({ notifyServer: false });
+    }
+    renderChatList();
+    return;
+  }
+
+  // Conserva chats ya paginados debajo y fusiona/reordena el bloque superior actualizado
+  const mergedMap = new Map();
+  for (const existing of state.chats) {
+    if (existing?.id) {
+      mergedMap.set(existing.id, existing);
+    }
+  }
+  for (const incoming of chats) {
+    if (incoming?.id) {
+      mergedMap.set(incoming.id, incoming);
+    }
+  }
+
+  state.chats = Array.from(mergedMap.values()).sort(
+    (a, b) => (b.timestamp || 0) - (a.timestamp || 0)
+  );
+  state.totalChats = Math.max(totalChats, state.chats.length);
+  state.hasMoreChats = hasMore && state.chats.length < state.totalChats;
+  renderChatList();
+}
+
+function handleChatsMore(payload) {
+  const { chats, totalChats, hasMore } = normalizeChatsPayload(payload);
+  state.isLoadingMoreChats = false;
+
+  // Si hay búsqueda activa, actualiza los resultados de búsqueda remota sin contaminar la paginación base
+  if (state.searchQuery.trim()) {
+    state.searchResults = chats;
+    renderChatList();
+    return;
+  }
+
+  const existingIds = new Set(state.chats.map((c) => c.id));
+  for (const chat of chats) {
+    if (chat?.id && !existingIds.has(chat.id)) {
+      state.chats.push(chat);
+      existingIds.add(chat.id);
+    }
+  }
+
+  state.chats.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+  state.totalChats = Math.max(totalChats, state.chats.length);
+  state.hasMoreChats = hasMore && state.chats.length < state.totalChats;
   renderChatList();
 }
 
@@ -1251,14 +1473,26 @@ socket.on('status', (payload) => {
   }
 });
 
-socket.on('chats:init', syncChatListFromServer);
-socket.on('chats:update', syncChatListFromServer);
+socket.on('chats:init', handleChatsInit);
+socket.on('chats:update', handleChatsUpdate);
+socket.on('chats:more', handleChatsMore);
 
-socket.on('chat:history', ({ chatId, messages }) => {
+socket.on('chat:history', ({ chatId, messages, hasMore }) => {
   if (chatId !== state.selectedChatId) {
     return;
   }
+  state.hasMoreMessages = Boolean(hasMore);
+  state.isLoadingMoreMessages = false;
   renderMessages(messages);
+});
+
+socket.on('chat:more-messages', ({ chatId, messages, hasMore }) => {
+  if (chatId !== state.selectedChatId) {
+    return;
+  }
+  state.isLoadingMoreMessages = false;
+  state.hasMoreMessages = Boolean(hasMore);
+  prependOlderMessages(messages);
 });
 
 socket.on('message:new', ({ chatId, message, chat }) => {
