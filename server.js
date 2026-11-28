@@ -1,6 +1,6 @@
 import express from 'express';
 import { createServer } from 'node:http';
-import { rm } from 'node:fs/promises';
+import { rmSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Server } from 'socket.io';
@@ -32,7 +32,8 @@ const HOST = '127.0.0.1';
 const PORT = Number(process.env.PORT) || 3000;
 const AUTH_DIR = path.join(__dirname, 'auth_info_baileys');
 const PUBLIC_DIR = path.join(__dirname, 'public');
-const RECONNECT_DELAY_MS = 3000;
+const BASE_RECONNECT_DELAY_MS = 3000;
+const MAX_RECONNECT_DELAY_MS = 30000;
 
 // Soporta tanto export default ESM (Baileys v7+) como interop CJS (Baileys v6)
 const createWASocket =
@@ -45,6 +46,7 @@ const io = new Server(httpServer);
 app.use(express.static(PUBLIC_DIR));
 
 const sessionState = {
+  connectionState: 'connecting',
   connected: false,
   loggedOut: false,
   qrDataUrl: null,
@@ -52,17 +54,34 @@ const sessionState = {
 
 let activeSocket = null;
 let reconnectTimer = null;
+let reconnectAttempts = 0;
 let isShuttingDown = false;
 let isLoggingOut = false;
 
 app.get('/health', (_req, res) => {
   res.json({
     ok: true,
+    state: sessionState.connectionState,
     connected: sessionState.connected,
     loggedOut: sessionState.loggedOut,
     chatsCount: getChats().length,
   });
 });
+
+function emitConnectionState(nextState, extra = {}, target = io) {
+  sessionState.connectionState = nextState;
+  target.emit('connection:state', {
+    state: nextState,
+    connected: nextState === 'open',
+    ...extra,
+  });
+}
+
+function clearClientActiveChats() {
+  for (const connectedSocket of io.sockets.sockets.values()) {
+    connectedSocket.data.activeChatId = null;
+  }
+}
 
 function emitChatsInit(target = io) {
   target.emit('chats:init', getInitialState().chats);
@@ -145,6 +164,11 @@ function handleIncomingWAMessages(messages = [], { emitRealtime = false, increme
 
 io.on('connection', (socket) => {
   socket.data.activeChatId = null;
+
+  socket.emit('connection:state', {
+    state: sessionState.connectionState,
+    connected: sessionState.connected,
+  });
 
   socket.emit('status', {
     connected: sessionState.connected,
@@ -273,6 +297,7 @@ io.on('connection', (socket) => {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
     }
+    reconnectAttempts = 0;
 
     const previousSocket = activeSocket;
     activeSocket = null;
@@ -295,13 +320,19 @@ io.on('connection', (socket) => {
       }
 
       clearStore();
-      await clearAuthState();
+      clearClientActiveChats();
+      clearAuthState();
 
       sessionState.connected = false;
-      sessionState.loggedOut = false;
+      sessionState.loggedOut = true;
       sessionState.qrDataUrl = null;
 
+      emitChatsUpdate();
       emitChatsInit();
+      emitConnectionState('logged_out', {
+        relinking: true,
+        message: 'Sesión cerrada. Generando un nuevo código QR...',
+      });
       io.emit('status', {
         connected: false,
         loggedOut: true,
@@ -318,31 +349,46 @@ io.on('connection', (socket) => {
 
     startWhatsApp().catch((error) => {
       console.error('[WhatsApp] Error al reiniciar flujo de QR:', error.message);
-      scheduleReconnect();
+      scheduleReconnect('restart_error');
     });
   });
 });
 
-function scheduleReconnect() {
+function getNextReconnectDelayMs(attempt) {
+  const exponential = BASE_RECONNECT_DELAY_MS * Math.pow(2, attempt);
+  return Math.min(MAX_RECONNECT_DELAY_MS, exponential);
+}
+
+function scheduleReconnect(reasonCode = null) {
   if (isShuttingDown || isLoggingOut || reconnectTimer) {
     return;
   }
 
+  const delayMs = getNextReconnectDelayMs(reconnectAttempts);
+  reconnectAttempts += 1;
+
+  emitConnectionState('reconnecting', {
+    attempt: reconnectAttempts,
+    delayMs,
+    reason: reasonCode,
+  });
+
   console.log(
-    `[WhatsApp] Reintentando conexión en ${RECONNECT_DELAY_MS / 1000}s...`
+    `[WhatsApp] Reintentando conexión (#${reconnectAttempts}) en ${(delayMs / 1000).toFixed(0)}s...`
   );
+
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
     startWhatsApp().catch((error) => {
       console.error('[WhatsApp] Error al reconectar:', error.message);
-      scheduleReconnect();
+      scheduleReconnect('reconnect_error');
     });
-  }, RECONNECT_DELAY_MS);
+  }, delayMs);
 }
 
-async function clearAuthState() {
+function clearAuthState() {
   try {
-    await rm(AUTH_DIR, { recursive: true, force: true });
+    rmSync(AUTH_DIR, { recursive: true, force: true });
     console.log('[WhatsApp] Carpeta de credenciales auth_info_baileys/ eliminada.');
   } catch (error) {
     console.error('[WhatsApp] No se pudo eliminar auth_info_baileys/:', error.message);
@@ -350,6 +396,10 @@ async function clearAuthState() {
 }
 
 async function startWhatsApp() {
+  if (sessionState.connectionState !== 'reconnecting') {
+    emitConnectionState('connecting');
+  }
+
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
 
   let version;
@@ -489,10 +539,12 @@ async function startWhatsApp() {
     }
 
     if (connection === 'open') {
+      reconnectAttempts = 0;
       sessionState.connected = true;
       sessionState.loggedOut = false;
       sessionState.qrDataUrl = null;
       console.log('[WhatsApp] Conexión abierta y autenticada correctamente.');
+      emitConnectionState('open');
       io.emit('status', { connected: true });
       emitChatsInit();
     }
@@ -503,25 +555,39 @@ async function startWhatsApp() {
       const isLoggedOut = statusCode === DisconnectReason.loggedOut;
 
       if (isLoggedOut) {
+        reconnectAttempts = 0;
         sessionState.loggedOut = true;
         sessionState.qrDataUrl = null;
         clearStore();
+        clearClientActiveChats();
         console.warn(
           '[WhatsApp] Sesión cerrada (loggedOut). Se requiere una nueva vinculación.'
         );
-        await clearAuthState();
+        clearAuthState();
+        emitChatsUpdate();
         emitChatsInit();
+        emitConnectionState('logged_out', {
+          message: 'Sesión cerrada. Se requiere nueva vinculación.',
+        });
         io.emit('status', {
           connected: false,
           loggedOut: true,
           message: 'Sesión cerrada. Se requiere nueva vinculación.',
         });
       } else {
+        const isRecoverable =
+          statusCode === DisconnectReason.connectionLost ||
+          statusCode === DisconnectReason.restartRequired ||
+          statusCode === DisconnectReason.connectionClosed ||
+          statusCode === DisconnectReason.timedOut;
+
         console.warn(
-          `[WhatsApp] Conexión cerrada (código: ${statusCode ?? 'desconocido'}). Reconectando...`
+          `[WhatsApp] Conexión cerrada (código: ${statusCode ?? 'desconocido'}${
+            isRecoverable ? ', recuperable' : ''
+          }). Manteniendo credenciales y reconectando...`
         );
-        io.emit('status', { connected: false });
-        scheduleReconnect();
+        io.emit('status', { connected: false, reconnecting: true });
+        scheduleReconnect(statusCode ?? null);
       }
     }
   });
