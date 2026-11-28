@@ -489,7 +489,8 @@ function createBubbleImageElement(
   imgEl.alt = captionText || 'Imagen de WhatsApp';
   imgEl.loading = 'lazy';
   imgEl.addEventListener('click', () => {
-    openImageLightbox(mediaUrl, captionText, messageId);
+    // Lee siempre imgEl.src actual para abrir la versión HD si ya se reemplazó en vivo
+    openImageLightbox(imgEl.src, captionText, messageId);
   });
   return imgEl;
 }
@@ -503,6 +504,9 @@ function renderMessageBubble(msg) {
 
   const bubble = document.createElement('div');
   bubble.className = 'message-bubble';
+  if (msg.id) {
+    bubble.dataset.messageId = msg.id;
+  }
 
   const safeText = toSafeText(msg.text);
 
@@ -512,7 +516,7 @@ function renderMessageBubble(msg) {
       trimmedText && trimmedText !== '📷 Imagen' ? safeText : '';
 
     if (isSafeImageDataUrl(msg.mediaUrl)) {
-      bubble.classList.add('has-media');
+      bubble.classList.add('has-image', 'has-media');
       bubble.appendChild(
         createBubbleImageElement(
           msg.mediaUrl,
@@ -1721,36 +1725,41 @@ socket.on('message:media-updated', ({ ok, chatId, messageId, mediaUrl, isThumbna
   const captionEl = bubble.querySelector('.message-text');
   const captionText = captionEl ? captionEl.textContent || '' : '';
 
-  if (ok && isSafeImageDataUrl(mediaUrl)) {
-    const existingImg = bubble.querySelector('.message-image');
+  if (ok !== false && isSafeImageDataUrl(mediaUrl)) {
+    const existingImg = bubble.querySelector('img.message-image');
     const placeholder = bubble.querySelector('.media-placeholder');
-    const freshImg = createBubbleImageElement(
-      mediaUrl,
-      captionText,
-      Boolean(isThumbnail),
-      messageId
-    );
 
-    bubble.classList.add('has-media');
-    if (placeholder) {
-      placeholder.replaceWith(freshImg);
-    } else if (existingImg) {
-      existingImg.replaceWith(freshImg);
+    bubble.classList.add('has-image', 'has-media');
+
+    if (existingImg) {
+      // Intercambio in-place para activar la transición suave de blur -> HD
+      existingImg.src = mediaUrl;
+      if (!isThumbnail) {
+        existingImg.classList.remove('is-thumbnail');
+      }
     } else {
-      bubble.prepend(freshImg);
+      const freshImg = createBubbleImageElement(
+        mediaUrl,
+        captionText,
+        Boolean(isThumbnail),
+        messageId
+      );
+      if (placeholder) {
+        placeholder.replaceWith(freshImg);
+      } else {
+        bubble.prepend(freshImg);
+      }
     }
 
-    // Actualiza en vivo el slide del lightbox si está abierto en esta imagen
-    if (isImageLightboxOpen()) {
-      const slideIndex = state.chatImages.findIndex(
-        (item) => item.messageId === messageId
-      );
-      if (slideIndex >= 0) {
-        state.chatImages[slideIndex].mediaUrl = mediaUrl;
-        state.chatImages[slideIndex].isThumbnail = Boolean(isThumbnail);
-        if (slideIndex === state.currentImageIndex) {
-          elements.lightboxImage.src = mediaUrl;
-        }
+    // Actualiza el carrusel del lightbox y la imagen activa si está abierto
+    const slideIndex = state.chatImages.findIndex(
+      (item) => item.messageId === messageId
+    );
+    if (slideIndex >= 0) {
+      state.chatImages[slideIndex].mediaUrl = mediaUrl;
+      state.chatImages[slideIndex].isThumbnail = Boolean(isThumbnail);
+      if (isImageLightboxOpen() && slideIndex === state.currentImageIndex) {
+        elements.lightboxImage.src = mediaUrl;
       }
     }
     return;

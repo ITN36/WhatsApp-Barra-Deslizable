@@ -501,6 +501,13 @@ async function hydrateMediaBatch(chatId, messagesBatch = [], { forceRetry = fals
             console.log(
               `[MEDIA OK] id=${msg.id} chat=${chatId} size=${buffer.length}B`
             );
+            io.emit('message:media-updated', {
+              ok: true,
+              chatId,
+              messageId: msg.id,
+              mediaUrl: dataUrl,
+              isThumbnail: false,
+            });
             hydrated[currentIndex] = updated || {
               ...msg,
               mediaUrl: dataUrl,
@@ -538,6 +545,30 @@ async function hydrateMediaBatch(chatId, messagesBatch = [], { forceRetry = fals
   }
 
   return hydrated.map(sanitizeMessageForClient);
+}
+
+async function rehydratePendingMediaForOpenChats() {
+  const openChatIds = new Set();
+  for (const connectedSocket of io.sockets.sockets.values()) {
+    if (connectedSocket.data?.activeChatId) {
+      openChatIds.add(connectedSocket.data.activeChatId);
+    }
+  }
+
+  for (const chatId of openChatIds) {
+    const page = getChatMessagesPage(chatId, 0, MESSAGES_PAGE_SIZE, {
+      includeRaw: true,
+    });
+    const hasPendingThumbnails = page.messages.some(
+      (msg) =>
+        msg?.type === 'image' &&
+        msg.rawMsg &&
+        (!msg.mediaUrl || msg.isThumbnail)
+    );
+    if (hasPendingThumbnails) {
+      await hydrateMediaBatch(page.chatId, page.messages, { forceRetry: true });
+    }
+  }
 }
 
 async function emitOpenChatHistories(filterChatIds = null) {
@@ -1377,6 +1408,11 @@ async function startWhatsApp() {
       emitConnectionState('open');
       io.emit('status', { connected: true });
       emitChatsInit();
+
+      // Al reconectar (ej. tras suspensión de la laptop), rehidrata miniaturas pendientes en chats abiertos
+      rehydratePendingMediaForOpenChats().catch(() => {
+        // Ignorar errores no críticos durante rehidratación tras reconexión
+      });
 
       // Sincroniza nombres reales de grupos participantes al abrir sesión
       sock
