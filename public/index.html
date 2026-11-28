@@ -231,28 +231,58 @@
       </main>
     </div>
 
-    <!-- Visor ampliado de imágenes (Lightbox) -->
+    <!-- Visor ampliado de imágenes estilo galería (Lightbox) -->
     <div
       id="image-lightbox"
       class="image-lightbox"
       role="dialog"
       aria-modal="true"
-      aria-label="Imagen ampliada"
+      aria-label="Galería de imágenes del chat"
       hidden
     >
+      <div class="lightbox-topbar">
+        <span
+          id="lightbox-counter"
+          class="lightbox-counter"
+          aria-live="polite"
+        ></span>
+        <button
+          id="btn-close-lightbox"
+          type="button"
+          class="lightbox-close-btn"
+          aria-label="Cerrar imagen ampliada"
+          title="Cerrar (Escape)"
+        >
+          ✕
+        </button>
+      </div>
+
       <button
-        id="btn-close-lightbox"
+        id="btn-lightbox-prev"
         type="button"
-        class="lightbox-close-btn"
-        aria-label="Cerrar imagen ampliada"
-        title="Cerrar (Escape)"
+        class="lightbox-nav-btn lightbox-prev"
+        aria-label="Imagen anterior"
+        title="Imagen anterior (←)"
+        hidden
       >
-        ✕
+        ‹
       </button>
+
       <figure class="lightbox-content">
         <img id="lightbox-image" class="lightbox-image" alt="Imagen ampliada" />
         <figcaption id="lightbox-caption" class="lightbox-caption" hidden></figcaption>
       </figure>
+
+      <button
+        id="btn-lightbox-next"
+        type="button"
+        class="lightbox-nav-btn lightbox-next"
+        aria-label="Imagen siguiente"
+        title="Imagen siguiente (→)"
+        hidden
+      >
+        ›
+      </button>
     </div>
 
     <script src="/socket.io/socket.io.js"></script>
