@@ -18,6 +18,7 @@ import {
   CHATS_PAGE_SIZE,
   MESSAGES_PAGE_SIZE,
   addMessage,
+  attachMediaUrl,
   canonicalizeChatId,
   clearStore,
   getChatMessagesPage,
@@ -26,7 +27,9 @@ import {
   getRawMessage,
   mapWAStatusToAck,
   markChatAsRead,
+  markMediaExpired,
   registerJidAlias,
+  sanitizeMessageForClient,
   saveRawMessage,
   selectRecentHistoryMessages,
   updateMessageStatus,
@@ -50,7 +53,7 @@ const PUBLIC_DIR = path.join(__dirname, 'public');
 const BASE_RECONNECT_DELAY_MS = 3000;
 const MAX_RECONNECT_DELAY_MS = 30000;
 const MAX_IMAGE_BYTES = 12 * 1024 * 1024;
-const MAX_HISTORY_IMAGE_DOWNLOADS = 25;
+const MEDIA_HYDRATION_CONCURRENCY = 4;
 const baileysLogger = pino({ level: 'silent' });
 
 // Soporta tanto export default ESM (Baileys v7+) como interop CJS (Baileys v6)
@@ -247,11 +250,29 @@ function extractMessageContent(rawMessage) {
       typeof content.imageMessage.caption === 'string'
         ? content.imageMessage.caption
         : '';
+
+    let thumbnailUrl = null;
+    if (content.imageMessage.jpegThumbnail) {
+      try {
+        const thumbBuf = Buffer.isBuffer(content.imageMessage.jpegThumbnail)
+          ? content.imageMessage.jpegThumbnail
+          : typeof content.imageMessage.jpegThumbnail === 'string'
+            ? Buffer.from(content.imageMessage.jpegThumbnail, 'base64')
+            : Buffer.from(content.imageMessage.jpegThumbnail);
+        if (thumbBuf.length > 0) {
+          thumbnailUrl = `data:image/jpeg;base64,${thumbBuf.toString('base64')}`;
+        }
+      } catch {
+        thumbnailUrl = null;
+      }
+    }
+
     return {
       kind: 'image',
       imageMessage: content.imageMessage,
       caption,
       mimetype,
+      thumbnailUrl,
     };
   }
 
@@ -358,7 +379,89 @@ function parseIncomingImagePayload(base64Data, fallbackMime = 'image/jpeg') {
   };
 }
 
-function emitOpenChatHistories(filterChatIds = null) {
+/**
+ * Descarga bajo demanda los buffers de imágenes pendientes dentro de un bloque paginado (<= 30 mensajes),
+ * cachea los Data URLs resueltos en store.js y omite rawMsg antes de emitir por Socket.io.
+ */
+async function hydrateMediaBatch(chatId, messagesBatch = []) {
+  if (!Array.isArray(messagesBatch) || messagesBatch.length === 0) {
+    return [];
+  }
+
+  const hydrated = messagesBatch.map((msg) => ({ ...msg }));
+  const pendingIndices = [];
+
+  for (let i = 0; i < hydrated.length; i += 1) {
+    const msg = hydrated[i];
+    if (
+      msg?.type === 'image' &&
+      (!msg.mediaUrl || msg.isThumbnail) &&
+      msg.rawMsg &&
+      !msg.mediaExpired
+    ) {
+      pendingIndices.push(i);
+    }
+  }
+
+  if (pendingIndices.length > 0) {
+    let cursor = 0;
+    const workerCount = Math.min(MEDIA_HYDRATION_CONCURRENCY, pendingIndices.length);
+
+    const runWorker = async () => {
+      while (cursor < pendingIndices.length) {
+        const currentIndex = pendingIndices[cursor];
+        cursor += 1;
+        const msg = hydrated[currentIndex];
+
+        try {
+          const buffer = await downloadMediaMessage(
+            msg.rawMsg,
+            'buffer',
+            {},
+            {
+              logger: baileysLogger,
+              reuploadRequest: activeSocket?.updateMediaMessage,
+            }
+          );
+
+          if (
+            Buffer.isBuffer(buffer) &&
+            buffer.length > 0 &&
+            buffer.length <= MAX_IMAGE_BYTES
+          ) {
+            const safeMime = msg.mimetype || 'image/jpeg';
+            const dataUrl = `data:${safeMime};base64,${buffer.toString('base64')}`;
+            const updated = attachMediaUrl(chatId, msg.id, dataUrl, safeMime);
+            hydrated[currentIndex] = updated || {
+              ...msg,
+              mediaUrl: dataUrl,
+              isThumbnail: false,
+              mediaExpired: false,
+            };
+          } else {
+            const expired = markMediaExpired(chatId, msg.id);
+            hydrated[currentIndex] = expired || {
+              ...msg,
+              mediaExpired: true,
+            };
+          }
+        } catch {
+          const expired = markMediaExpired(chatId, msg.id);
+          hydrated[currentIndex] = expired || {
+            ...msg,
+            mediaExpired: true,
+          };
+        }
+      }
+    };
+
+    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  }
+
+  return hydrated.map(sanitizeMessageForClient);
+}
+
+async function emitOpenChatHistories(filterChatIds = null) {
   for (const connectedSocket of io.sockets.sockets.values()) {
     const openChatId = connectedSocket.data?.activeChatId;
     if (!openChatId) {
@@ -367,10 +470,13 @@ function emitOpenChatHistories(filterChatIds = null) {
     if (filterChatIds && !filterChatIds.has(openChatId)) {
       continue;
     }
-    const page = getChatMessagesPage(openChatId, 0, MESSAGES_PAGE_SIZE);
+    const page = getChatMessagesPage(openChatId, 0, MESSAGES_PAGE_SIZE, {
+      includeRaw: true,
+    });
+    const hydratedMessages = await hydrateMediaBatch(page.chatId, page.messages);
     connectedSocket.emit('chat:history', {
       chatId: page.chatId,
-      messages: page.messages,
+      messages: hydratedMessages,
       totalMessages: page.totalMessages,
       hasMore: page.hasMore,
       isLiveRefresh: true,
@@ -384,11 +490,9 @@ async function handleIncomingWAMessages(
     emitRealtime = false,
     incrementUnread = false,
     downloadImages = true,
-    maxImageDownloads = Number.POSITIVE_INFINITY,
   } = {}
 ) {
   let hasChanges = false;
-  let downloadedImagesCount = 0;
   const touchedChatIds = new Set();
 
   for (const msg of messages) {
@@ -421,8 +525,11 @@ async function handleIncomingWAMessages(
     let result = { added: false, message: null, chat: null };
 
     if (extracted.kind === 'image') {
-      let storedAsImage = false;
-      if (downloadImages && downloadedImagesCount < maxImageDownloads) {
+      let resolvedMediaUrl = null;
+      let isThumbnail = false;
+      let rawMsgRef = msg;
+
+      if (downloadImages) {
         try {
           const buffer = await downloadMediaMessage(
             msg,
@@ -435,23 +542,8 @@ async function handleIncomingWAMessages(
           );
 
           if (Buffer.isBuffer(buffer) && buffer.length > 0 && buffer.length <= MAX_IMAGE_BYTES) {
-            downloadedImagesCount += 1;
-            const mediaUrl = `data:${extracted.mimetype};base64,${buffer.toString('base64')}`;
-            result = addMessage(
-              chatId,
-              {
-                id: msg.key?.id,
-                fromMe,
-                type: 'image',
-                text: extracted.caption,
-                mediaUrl,
-                mimetype: extracted.mimetype,
-                timestamp: messageTimestamp,
-                status: fromMe ? mapWAStatusToAck(msg.status) || 'sent' : undefined,
-              },
-              baseOptions
-            );
-            storedAsImage = true;
+            resolvedMediaUrl = `data:${extracted.mimetype};base64,${buffer.toString('base64')}`;
+            rawMsgRef = null;
           }
         } catch (error) {
           if (emitRealtime) {
@@ -460,24 +552,28 @@ async function handleIncomingWAMessages(
         }
       }
 
-      // En historial antiguo si no se pudo descargar la imagen, preserva caption/referencia
-      if (!storedAsImage) {
-        const fallbackLabel = extracted.caption
-          ? `📷 ${extracted.caption}`
-          : '📷 Imagen';
-        result = addMessage(
-          chatId,
-          {
-            id: msg.key?.id,
-            fromMe,
-            type: 'text',
-            text: fallbackLabel,
-            timestamp: messageTimestamp,
-            status: fromMe ? mapWAStatusToAck(msg.status) || 'sent' : undefined,
-          },
-          baseOptions
-        );
+      if (!resolvedMediaUrl && extracted.thumbnailUrl) {
+        resolvedMediaUrl = extracted.thumbnailUrl;
+        isThumbnail = true;
       }
+
+      result = addMessage(
+        chatId,
+        {
+          id: msg.key?.id,
+          fromMe,
+          type: 'image',
+          text: extracted.caption,
+          mediaUrl: resolvedMediaUrl,
+          mimetype: extracted.mimetype,
+          isThumbnail,
+          mediaExpired: false,
+          rawMsg: rawMsgRef,
+          timestamp: messageTimestamp,
+          status: fromMe ? mapWAStatusToAck(msg.status) || 'sent' : undefined,
+        },
+        baseOptions
+      );
     } else {
       result = addMessage(
         chatId,
@@ -573,7 +669,7 @@ io.on('connection', (socket) => {
     }
   });
 
-  socket.on('chat:select', (payload) => {
+  socket.on('chat:select', async (payload) => {
     const rawChatId = typeof payload === 'string' ? payload : payload?.chatId;
     const chatId = canonicalizeChatId(rawChatId);
     if (!chatId) {
@@ -588,10 +684,14 @@ io.on('connection', (socket) => {
       markMessagesReadSafely(readKeys);
     }
 
-    const page = getChatMessagesPage(chatId, 0, MESSAGES_PAGE_SIZE);
+    const page = getChatMessagesPage(chatId, 0, MESSAGES_PAGE_SIZE, {
+      includeRaw: true,
+    });
+    const hydratedMessages = await hydrateMediaBatch(page.chatId, page.messages);
+
     socket.emit('chat:history', {
       chatId: page.chatId,
-      messages: page.messages,
+      messages: hydratedMessages,
       totalMessages: page.totalMessages,
       hasMore: page.hasMore,
     });
@@ -601,15 +701,23 @@ io.on('connection', (socket) => {
     }
   });
 
-  socket.on('chat:load-more-messages', (payload, ack) => {
+  socket.on('chat:load-more-messages', async (payload, ack) => {
     const rawChatId = typeof payload?.chatId === 'string' ? payload.chatId.trim() : '';
     const offset = Number.parseInt(payload?.offset, 10) || 0;
     const limit = Number.parseInt(payload?.limit, 10) || MESSAGES_PAGE_SIZE;
 
-    const page = getChatMessagesPage(rawChatId, offset, limit);
-    socket.emit('chat:more-messages', page);
+    const page = getChatMessagesPage(rawChatId, offset, limit, {
+      includeRaw: true,
+    });
+    const hydratedMessages = await hydrateMediaBatch(page.chatId, page.messages);
+    const response = {
+      ...page,
+      messages: hydratedMessages,
+    };
+
+    socket.emit('chat:more-messages', response);
     if (typeof ack === 'function') {
-      ack(page);
+      ack(response);
     }
   });
 
@@ -979,12 +1087,11 @@ async function startWhatsApp() {
       await handleIncomingWAMessages(recentBatch, {
         emitRealtime: false,
         incrementUnread: false,
-        downloadImages: true,
-        maxImageDownloads: MAX_HISTORY_IMAGE_DOWNLOADS,
+        downloadImages: false,
       });
 
       emitChatsInit();
-      emitOpenChatHistories();
+      await emitOpenChatHistories();
     }
   );
 
@@ -1057,11 +1164,11 @@ async function startWhatsApp() {
     const { touchedChatIds } = await handleIncomingWAMessages(messages, {
       emitRealtime: true,
       incrementUnread: type === 'notify',
-      downloadImages: true,
+      downloadImages: type === 'notify',
     });
 
     if (touchedChatIds.size > 0) {
-      emitOpenChatHistories(touchedChatIds);
+      await emitOpenChatHistories(touchedChatIds);
     }
   });
 
