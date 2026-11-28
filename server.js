@@ -53,7 +53,7 @@ const PUBLIC_DIR = path.join(__dirname, 'public');
 const BASE_RECONNECT_DELAY_MS = 3000;
 const MAX_RECONNECT_DELAY_MS = 30000;
 const MAX_IMAGE_BYTES = 12 * 1024 * 1024;
-const MEDIA_HYDRATION_CONCURRENCY = 4;
+const MEDIA_HYDRATION_CONCURRENCY = 3;
 const baileysLogger = pino({ level: 'silent' });
 
 // Soporta tanto export default ESM (Baileys v7+) como interop CJS (Baileys v6)
@@ -250,6 +250,12 @@ function extractMessageContent(rawMsg) {
     return null;
   }
 
+  // Ignora contenedores vacíos albumMessage para no generar burbujas fantasma;
+  // cada imageMessage hijo se procesa individualmente con su propio rawMsg.
+  if (content.albumMessage && !content.imageMessage) {
+    return null;
+  }
+
   // Evalúa imageMessage primero para garantizar clasificación obligatoria type: 'image'
   if (content.imageMessage) {
     const mimetype =
@@ -438,7 +444,9 @@ async function hydrateMediaBatch(chatId, messagesBatch = [], { forceRetry = fals
   for (let i = 0; i < hydrated.length; i += 1) {
     const msg = hydrated[i];
     const needsFullImage = !msg?.mediaUrl || Boolean(msg?.isThumbnail);
-    const eligible = forceRetry ? needsFullImage : needsFullImage && !msg?.mediaExpired;
+    const eligible = forceRetry
+      ? needsFullImage
+      : needsFullImage && (!msg?.mediaExpired || Boolean(msg?.isThumbnail));
 
     if (msg?.type === 'image' && eligible && msg.rawMsg) {
       pendingIndices.push(i);
@@ -524,7 +532,9 @@ async function hydrateMediaBatch(chatId, messagesBatch = [], { forceRetry = fals
       }
     };
 
-    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+    await Promise.allSettled(
+      Array.from({ length: workerCount }, () => runWorker())
+    );
   }
 
   return hydrated.map(sanitizeMessageForClient);
