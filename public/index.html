@@ -148,23 +148,6 @@
     </div>
 
     <script src="/socket.io/socket.io.js"></script>
-    <script>
-      const socket = io();
-      socket.on("qr", (qrDataUrl) => {
-        const img = document.getElementById("qr-image");
-        const placeholder = document.getElementById("qr-placeholder");
-        const statusEl = document.getElementById("connection-status");
-        if (img) {
-          img.src = qrDataUrl;
-          img.hidden = false;
-        }
-        if (placeholder) placeholder.hidden = true;
-        if (statusEl) statusEl.textContent = "Escanea el código QR con WhatsApp.";
-      });
-      socket.on("status", (payload) => {
-        const overlay = document.getElementById("qr-overlay");
-        if (overlay) overlay.classList.toggle("hidden", Boolean(payload?.connected));
-      });
-    </script>
+    <script src="/app.js" defer></script>
   </body>
 </html>
