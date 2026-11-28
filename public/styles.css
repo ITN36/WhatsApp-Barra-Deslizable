@@ -747,6 +747,47 @@ body {
   overflow-wrap: anywhere;
 }
 
+.media-placeholder {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.45rem;
+  max-width: 100%;
+  padding: 0.55rem 0.7rem;
+  margin-bottom: 0.25rem;
+  border-radius: 8px;
+  background: rgba(11, 20, 26, 0.38);
+  border: 1px dashed rgba(134, 150, 160, 0.38);
+}
+
+.media-placeholder-text {
+  font-size: 0.81rem;
+  color: var(--text-secondary);
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+
+.media-retry-btn {
+  border: 1px solid rgba(0, 168, 132, 0.45);
+  border-radius: 7px;
+  padding: 0.3rem 0.65rem;
+  background: rgba(0, 168, 132, 0.16);
+  color: var(--text-primary);
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.15s ease, opacity 0.15s ease;
+}
+
+.media-retry-btn:hover:not(:disabled) {
+  background: rgba(0, 168, 132, 0.28);
+}
+
+.media-retry-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
 .message-bubble.has-media .message-text {
   padding: 0.15rem 0.35rem 0;
 }

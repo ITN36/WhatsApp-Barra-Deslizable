@@ -357,6 +357,21 @@ function renderEmptyMessages(text) {
   elements.messagesContainer.appendChild(emptyEl);
 }
 
+function createBubbleImageElement(mediaUrl, captionText, isThumbnail = false) {
+  const imgEl = document.createElement('img');
+  imgEl.className = 'message-image';
+  if (isThumbnail) {
+    imgEl.classList.add('is-thumbnail');
+  }
+  imgEl.src = mediaUrl;
+  imgEl.alt = captionText || 'Imagen de WhatsApp';
+  imgEl.loading = 'lazy';
+  imgEl.addEventListener('click', () => {
+    openImageLightbox(mediaUrl, captionText);
+  });
+  return imgEl;
+}
+
 function renderMessageBubble(msg) {
   const row = document.createElement('div');
   row.className = `message-row ${msg.fromMe ? 'from-me' : 'from-them'}`;
@@ -367,37 +382,55 @@ function renderMessageBubble(msg) {
   const bubble = document.createElement('div');
   bubble.className = 'message-bubble';
 
-  const isImageMessage = msg.type === 'image';
-  const hasValidImage = isImageMessage && isSafeImageDataUrl(msg.mediaUrl);
-  const showExpiredState =
-    isImageMessage &&
-    (Boolean(msg.mediaExpired) && (!hasValidImage || Boolean(msg.isThumbnail)));
   const safeText = toSafeText(msg.text);
 
-  if (isImageMessage) {
-    if (showExpiredState || !hasValidImage) {
-      const expiredEl = document.createElement('div');
-      expiredEl.className = 'message-media-expired';
-      expiredEl.textContent = '⚠️ Imagen no disponible en historial';
-      bubble.appendChild(expiredEl);
-    } else {
-      bubble.classList.add('has-media');
-      const imgEl = document.createElement('img');
-      imgEl.className = 'message-image';
-      if (msg.isThumbnail) {
-        imgEl.classList.add('is-thumbnail');
-      }
-      imgEl.src = msg.mediaUrl;
-      imgEl.alt = safeText || 'Imagen de WhatsApp';
-      imgEl.loading = 'lazy';
-      imgEl.addEventListener('click', () => {
-        openImageLightbox(msg.mediaUrl, safeText);
-      });
-      bubble.appendChild(imgEl);
-    }
-  }
+  if (msg.type === 'image') {
+    const trimmedText = safeText.trim();
+    const realCaption =
+      trimmedText && trimmedText !== '📷 Imagen' ? safeText : '';
 
-  if (!isImageMessage || safeText.trim().length > 0) {
+    if (isSafeImageDataUrl(msg.mediaUrl)) {
+      bubble.classList.add('has-media');
+      bubble.appendChild(
+        createBubbleImageElement(msg.mediaUrl, realCaption, Boolean(msg.isThumbnail))
+      );
+    } else {
+      const placeholder = document.createElement('div');
+      placeholder.className = 'media-placeholder';
+
+      const statusText = document.createElement('span');
+      statusText.className = 'media-placeholder-text';
+      statusText.textContent = msg.mediaExpired
+        ? '⚠️ Imagen no disponible en historial'
+        : 'Imagen pendiente de descarga';
+
+      const retryBtn = document.createElement('button');
+      retryBtn.type = 'button';
+      retryBtn.className = 'media-retry-btn';
+      retryBtn.textContent = '🔄 Cargar imagen';
+      retryBtn.addEventListener('click', () => {
+        if (!state.selectedChatId || !msg.id) {
+          return;
+        }
+        retryBtn.disabled = true;
+        retryBtn.textContent = 'Cargando...';
+        socket.emit('media:retry', {
+          chatId: state.selectedChatId,
+          messageId: msg.id,
+        });
+      });
+
+      placeholder.append(statusText, retryBtn);
+      bubble.appendChild(placeholder);
+    }
+
+    if (realCaption) {
+      const textEl = document.createElement('p');
+      textEl.className = 'message-text';
+      textEl.textContent = realCaption;
+      bubble.appendChild(textEl);
+    }
+  } else {
     const textEl = document.createElement('p');
     textEl.className = 'message-text';
     textEl.textContent = safeText;
@@ -1526,6 +1559,55 @@ socket.on('chat:more-messages', ({ chatId, messages, hasMore }) => {
   state.isLoadingMoreMessages = false;
   state.hasMoreMessages = Boolean(hasMore);
   prependOlderMessages(messages);
+});
+
+socket.on('message:media-updated', ({ ok, chatId, messageId, mediaUrl, isThumbnail }) => {
+  if (chatId !== state.selectedChatId || !messageId) {
+    return;
+  }
+
+  const row = findMessageRowByIds([messageId]);
+  if (!row) {
+    return;
+  }
+
+  const bubble = row.querySelector('.message-bubble');
+  if (!bubble) {
+    return;
+  }
+
+  const captionEl = bubble.querySelector('.message-text');
+  const captionText = captionEl ? captionEl.textContent || '' : '';
+
+  if (ok && isSafeImageDataUrl(mediaUrl)) {
+    const existingImg = bubble.querySelector('.message-image');
+    const placeholder = bubble.querySelector('.media-placeholder');
+    const freshImg = createBubbleImageElement(
+      mediaUrl,
+      captionText,
+      Boolean(isThumbnail)
+    );
+
+    bubble.classList.add('has-media');
+    if (placeholder) {
+      placeholder.replaceWith(freshImg);
+    } else if (existingImg) {
+      existingImg.replaceWith(freshImg);
+    } else {
+      bubble.prepend(freshImg);
+    }
+    return;
+  }
+
+  const retryBtn = bubble.querySelector('.media-retry-btn');
+  const statusEl = bubble.querySelector('.media-placeholder-text');
+  if (retryBtn) {
+    retryBtn.disabled = false;
+    retryBtn.textContent = '🔄 Cargar imagen';
+  }
+  if (statusEl) {
+    statusEl.textContent = '⚠️ No se pudo descargar. Reintenta de nuevo';
+  }
 });
 
 socket.on('message:new', ({ chatId, message, chat }) => {
