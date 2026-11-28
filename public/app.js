@@ -24,10 +24,24 @@ const elements = {
   btnApplyUpdate: document.getElementById('btn-apply-update'),
   btnDismissUpdate: document.getElementById('btn-dismiss-update'),
   messagesContainer: document.getElementById('messages-container'),
+  imagePreviewBar: document.getElementById('image-preview-bar'),
+  imagePreviewThumb: document.getElementById('image-preview-thumb'),
+  imagePreviewName: document.getElementById('image-preview-name'),
+  btnCancelImage: document.getElementById('btn-cancel-image'),
+  imageFileInput: document.getElementById('image-file-input'),
+  btnAttachImage: document.getElementById('btn-attach-image'),
   messageForm: document.getElementById('message-form'),
   messageInput: document.getElementById('message-input'),
   btnSend: document.getElementById('btn-send'),
+  imageLightbox: document.getElementById('image-lightbox'),
+  btnCloseLightbox: document.getElementById('btn-close-lightbox'),
+  lightboxImage: document.getElementById('lightbox-image'),
+  lightboxCaption: document.getElementById('lightbox-caption'),
 };
+
+const MAX_CLIENT_IMAGE_BYTES = 12 * 1024 * 1024;
+const DEFAULT_INPUT_PLACEHOLDER =
+  'Escribe un mensaje... (Enter envía, Shift+Enter salto de línea)';
 
 const state = {
   connected: false,
@@ -40,6 +54,7 @@ const state = {
   manualUpdateCheck: false,
   reloadingAfterUpdate: false,
   updateDismissed: false,
+  pendingImage: null,
 };
 
 function toSafeText(value, fallback = '') {
@@ -85,6 +100,105 @@ function setQrOverlayVisible(visible) {
 function setComposerEnabled(enabled) {
   elements.messageInput.disabled = !enabled;
   elements.btnSend.disabled = !enabled;
+  if (elements.btnAttachImage) {
+    elements.btnAttachImage.disabled = !enabled;
+  }
+  if (!enabled) {
+    clearPendingImage();
+  }
+}
+
+function clearPendingImage() {
+  state.pendingImage = null;
+  if (elements.imagePreviewBar) {
+    elements.imagePreviewBar.hidden = true;
+  }
+  if (elements.imagePreviewThumb) {
+    elements.imagePreviewThumb.removeAttribute('src');
+  }
+  if (elements.imageFileInput) {
+    elements.imageFileInput.value = '';
+  }
+  elements.messageInput.placeholder = DEFAULT_INPUT_PLACEHOLDER;
+}
+
+function stageImageFile(file) {
+  if (!file || !state.selectedChatId || !state.connected) {
+    return;
+  }
+  if (!file.type || !file.type.startsWith('image/')) {
+    elements.activeChatSubtitle.textContent = 'Solo se permiten archivos de imagen.';
+    return;
+  }
+  if (file.size > MAX_CLIENT_IMAGE_BYTES) {
+    elements.activeChatSubtitle.textContent =
+      'La imagen supera el límite de 12 MB.';
+    return;
+  }
+
+  const reader = new FileReader();
+  reader.onload = () => {
+    const dataUrl = typeof reader.result === 'string' ? reader.result : '';
+    if (!isSafeImageDataUrl(dataUrl)) {
+      return;
+    }
+
+    const base64Index = dataUrl.indexOf(',');
+    const base64Data = base64Index >= 0 ? dataUrl.slice(base64Index + 1) : '';
+    if (!base64Data) {
+      return;
+    }
+
+    state.pendingImage = {
+      dataUrl,
+      base64Data,
+      mimetype: file.type || 'image/jpeg',
+      name: file.name || 'Imagen del portapapeles',
+    };
+
+    if (elements.imagePreviewThumb) {
+      elements.imagePreviewThumb.src = dataUrl;
+    }
+    if (elements.imagePreviewName) {
+      elements.imagePreviewName.textContent = toSafeText(state.pendingImage.name);
+    }
+    if (elements.imagePreviewBar) {
+      elements.imagePreviewBar.hidden = false;
+    }
+
+    elements.messageInput.placeholder =
+      'Añade un comentario opcional... (Enter envía la imagen)';
+    elements.messageInput.focus();
+  };
+  reader.readAsDataURL(file);
+}
+
+function openImageLightbox(mediaUrl, caption = '') {
+  if (!elements.imageLightbox || !isSafeImageDataUrl(mediaUrl)) {
+    return;
+  }
+
+  elements.lightboxImage.src = mediaUrl;
+  const safeCaption = toSafeText(caption).trim();
+  if (safeCaption) {
+    elements.lightboxCaption.textContent = safeCaption;
+    elements.lightboxCaption.hidden = false;
+  } else {
+    elements.lightboxCaption.textContent = '';
+    elements.lightboxCaption.hidden = true;
+  }
+
+  elements.imageLightbox.hidden = false;
+}
+
+function closeImageLightbox() {
+  if (!elements.imageLightbox) {
+    return;
+  }
+  elements.imageLightbox.hidden = true;
+  elements.lightboxImage.removeAttribute('src');
+  elements.lightboxCaption.textContent = '';
+  elements.lightboxCaption.hidden = true;
 }
 
 function autoResizeMessageInput() {
@@ -234,9 +348,28 @@ function createMessageElement(msg) {
   const bubble = document.createElement('div');
   bubble.className = 'message-bubble';
 
-  const textEl = document.createElement('p');
-  textEl.className = 'message-text';
-  textEl.textContent = toSafeText(msg.text);
+  const isImage = msg.type === 'image' && isSafeImageDataUrl(msg.mediaUrl);
+  const safeText = toSafeText(msg.text);
+
+  if (isImage) {
+    bubble.classList.add('has-media');
+    const imgEl = document.createElement('img');
+    imgEl.className = 'message-image';
+    imgEl.src = msg.mediaUrl;
+    imgEl.alt = safeText || 'Imagen de WhatsApp';
+    imgEl.loading = 'lazy';
+    imgEl.addEventListener('click', () => {
+      openImageLightbox(msg.mediaUrl, safeText);
+    });
+    bubble.appendChild(imgEl);
+  }
+
+  if (!isImage || safeText.trim().length > 0) {
+    const textEl = document.createElement('p');
+    textEl.className = 'message-text';
+    textEl.textContent = safeText;
+    bubble.appendChild(textEl);
+  }
 
   const metaEl = document.createElement('div');
   metaEl.className = 'message-meta';
@@ -255,7 +388,7 @@ function createMessageElement(msg) {
     metaEl.appendChild(ackEl);
   }
 
-  bubble.append(textEl, metaEl);
+  bubble.appendChild(metaEl);
   row.appendChild(bubble);
   return row;
 }
@@ -363,6 +496,9 @@ function clearActiveChat({ notifyServer = true } = {}) {
 }
 
 function selectChat(chat) {
+  if (state.selectedChatId !== chat.id) {
+    clearPendingImage();
+  }
   state.selectedChatId = chat.id;
   elements.activeChatName.textContent = chat.name || chat.id;
   elements.activeChatSubtitle.textContent = state.connected
@@ -458,7 +594,7 @@ function getSidebarWidthPx() {
 }
 
 function shouldIgnoreSwipeStart(event) {
-  if (!elements.qrOverlay.classList.contains('hidden')) {
+  if (!elements.qrOverlay.classList.contains('hidden') || isImageLightboxOpen()) {
     return true;
   }
   if (event.pointerType === 'mouse' && event.button !== 0) {
@@ -611,7 +747,7 @@ function handlePointerEnd(event) {
 }
 
 function isImageLightboxOpen() {
-  return false;
+  return Boolean(elements.imageLightbox && !elements.imageLightbox.hidden);
 }
 
 function handleGlobalKeydown(event) {
@@ -632,6 +768,8 @@ function handleGlobalKeydown(event) {
 
   if (event.key === 'Escape') {
     if (isImageLightboxOpen()) {
+      event.preventDefault();
+      closeImageLightbox();
       return;
     }
 
@@ -707,7 +845,41 @@ elements.chatSearch.addEventListener('input', (event) => {
 
 function submitMessage() {
   const text = elements.messageInput.value.trim();
-  if (!state.selectedChatId || !text || !state.connected) {
+  if (!state.selectedChatId || !state.connected) {
+    return;
+  }
+
+  if (state.pendingImage) {
+    const pending = state.pendingImage;
+    const clientTempId = `tmp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
+    appendMessage({
+      id: clientTempId,
+      fromMe: true,
+      type: 'image',
+      text,
+      mediaUrl: pending.dataUrl,
+      mimetype: pending.mimetype,
+      timestamp: Date.now(),
+      status: 'pending',
+    });
+
+    socket.emit('message:send-image', {
+      chatId: state.selectedChatId,
+      base64Data: pending.base64Data,
+      mimetype: pending.mimetype,
+      caption: text,
+      clientTempId,
+    });
+
+    clearPendingImage();
+    elements.messageInput.value = '';
+    autoResizeMessageInput();
+    elements.messageInput.focus();
+    return;
+  }
+
+  if (!text) {
     return;
   }
 
@@ -716,6 +888,7 @@ function submitMessage() {
   appendMessage({
     id: clientTempId,
     fromMe: true,
+    type: 'text',
     text,
     timestamp: Date.now(),
     status: 'pending',
@@ -731,6 +904,52 @@ function submitMessage() {
   autoResizeMessageInput();
   elements.messageInput.focus();
 }
+
+elements.btnAttachImage?.addEventListener('click', () => {
+  if (!state.selectedChatId || !state.connected) {
+    return;
+  }
+  elements.imageFileInput?.click();
+});
+
+elements.imageFileInput?.addEventListener('change', (event) => {
+  const file = event.target.files?.[0];
+  if (file) {
+    stageImageFile(file);
+  }
+  event.target.value = '';
+});
+
+elements.btnCancelImage?.addEventListener('click', () => {
+  clearPendingImage();
+  elements.messageInput.focus();
+});
+
+elements.messageInput.addEventListener('paste', (event) => {
+  const items = event.clipboardData?.items;
+  if (!items || !state.selectedChatId || !state.connected) {
+    return;
+  }
+
+  for (const item of items) {
+    if (item.type && item.type.startsWith('image/')) {
+      const file = item.getAsFile();
+      if (file) {
+        event.preventDefault();
+        stageImageFile(file);
+        return;
+      }
+    }
+  }
+});
+
+elements.btnCloseLightbox?.addEventListener('click', closeImageLightbox);
+
+elements.imageLightbox?.addEventListener('click', (event) => {
+  if (event.target === elements.imageLightbox) {
+    closeImageLightbox();
+  }
+});
 
 elements.messageInput.addEventListener('input', autoResizeMessageInput);
 
