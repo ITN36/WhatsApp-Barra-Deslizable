@@ -1,5 +1,6 @@
 import express from 'express';
 import { createServer } from 'node:http';
+import { spawn } from 'node:child_process';
 import { rmSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -24,6 +25,12 @@ import {
   upsertChats,
   upsertContacts,
 } from './store.js';
+import {
+  RESTART_EXIT_CODE,
+  applyUpdate,
+  checkForUpdates,
+  getCurrentVersion,
+} from './updater.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -52,8 +59,16 @@ const sessionState = {
   qrDataUrl: null,
 };
 
+let updateState = {
+  currentVersion: getCurrentVersion(),
+  latestVersion: getCurrentVersion(),
+  updateAvailable: false,
+  checkedAt: null,
+};
+
 let activeSocket = null;
 let reconnectTimer = null;
+let updateCheckInterval = null;
 let reconnectAttempts = 0;
 let isShuttingDown = false;
 let isLoggingOut = false;
@@ -61,12 +76,36 @@ let isLoggingOut = false;
 app.get('/health', (_req, res) => {
   res.json({
     ok: true,
+    version: updateState.currentVersion,
     state: sessionState.connectionState,
     connected: sessionState.connected,
     loggedOut: sessionState.loggedOut,
     chatsCount: getChats().length,
   });
 });
+
+app.get('/api/version', (_req, res) => {
+  res.json(updateState);
+});
+
+async function refreshUpdateState({ notifyClients = true } = {}) {
+  const result = await checkForUpdates();
+  updateState = {
+    currentVersion: result.currentVersion,
+    latestVersion: result.latestVersion,
+    updateAvailable: Boolean(result.updateAvailable),
+    checkedAt: result.checkedAt,
+  };
+
+  if (notifyClients) {
+    io.emit('update:status', {
+      stage: updateState.updateAvailable ? 'available' : 'up_to_date',
+      ...updateState,
+    });
+  }
+
+  return updateState;
+}
 
 function emitConnectionState(nextState, extra = {}, target = io) {
   sessionState.connectionState = nextState;
@@ -180,6 +219,30 @@ io.on('connection', (socket) => {
   }
 
   emitChatsInit(socket);
+
+  socket.emit('update:status', {
+    stage: updateState.updateAvailable ? 'available' : 'up_to_date',
+    ...updateState,
+  });
+
+  socket.on('update:check', async () => {
+    await refreshUpdateState({ notifyClients: true });
+  });
+
+  socket.on('update:apply', async () => {
+    const result = await applyUpdate((progress) => {
+      io.emit('update:status', {
+        ...updateState,
+        ...progress,
+      });
+    });
+
+    if (result.ok) {
+      setTimeout(() => {
+        restartServerProcess();
+      }, 600);
+    }
+  });
 
   socket.on('chat:select', (payload) => {
     const chatId = typeof payload === 'string' ? payload : payload?.chatId;
@@ -585,6 +648,50 @@ async function startWhatsApp() {
   });
 }
 
+function restartServerProcess() {
+  if (isShuttingDown) {
+    return;
+  }
+  isShuttingDown = true;
+  console.log('[Actualizador] Reiniciando servidor con la nueva versión...');
+
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  if (updateCheckInterval) {
+    clearInterval(updateCheckInterval);
+    updateCheckInterval = null;
+  }
+  if (activeSocket?.ws) {
+    try {
+      activeSocket.ws.close();
+    } catch {
+      // Ignorar errores al cerrar WebSocket durante el reinicio
+    }
+  }
+
+  const finishRestart = () => {
+    if (process.env.LAUNCHED_BY_WRAPPER === '1') {
+      process.exit(RESTART_EXIT_CODE);
+      return;
+    }
+
+    const child = spawn(process.execPath, [path.join(__dirname, 'server.js')], {
+      cwd: __dirname,
+      detached: true,
+      stdio: 'inherit',
+    });
+    child.unref();
+    process.exit(0);
+  };
+
+  io.close(() => {
+    httpServer.close(finishRestart);
+  });
+  setTimeout(finishRestart, 2500).unref();
+}
+
 function shutdown(signal) {
   if (isShuttingDown) {
     return;
@@ -595,6 +702,10 @@ function shutdown(signal) {
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
+  }
+  if (updateCheckInterval) {
+    clearInterval(updateCheckInterval);
+    updateCheckInterval = null;
   }
 
   if (activeSocket?.ws) {
@@ -616,9 +727,19 @@ process.on('SIGINT', () => shutdown('SIGINT'));
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 
 httpServer.listen(PORT, HOST, () => {
-  console.log(`[Servidor] Escuchando localmente en http://localhost:${PORT}`);
+  console.log(
+    `[Servidor] v${updateState.currentVersion} escuchando localmente en http://localhost:${PORT}`
+  );
   startWhatsApp().catch((error) => {
     console.error('[WhatsApp] Error inicial al conectar:', error.message);
     scheduleReconnect();
   });
+
+  setTimeout(() => {
+    refreshUpdateState({ notifyClients: true }).catch(() => {});
+  }, 3000);
+
+  updateCheckInterval = setInterval(() => {
+    refreshUpdateState({ notifyClients: true }).catch(() => {});
+  }, 6 * 60 * 60 * 1000);
 });
