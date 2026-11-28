@@ -717,6 +717,75 @@ body {
   padding: 4px;
 }
 
+.message-bubble.has-image.is-album {
+  width: min(300px, 100%);
+  max-width: 300px;
+}
+
+.album-grid {
+  display: grid;
+  gap: 3px;
+  width: 100%;
+  border-radius: 8px;
+  overflow: hidden;
+  margin-bottom: 0.25rem;
+}
+
+.album-grid.count-2,
+.album-grid.count-3,
+.album-grid.count-4 {
+  grid-template-columns: repeat(2, 1fr);
+}
+
+.album-cell {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  overflow: hidden;
+  background: rgba(11, 20, 26, 0.45);
+  cursor: zoom-in;
+}
+
+.album-grid.count-3 .album-cell:first-child {
+  grid-column: span 2;
+  aspect-ratio: 16 / 10;
+}
+
+.album-cell .message-image {
+  width: 100%;
+  height: 100%;
+  max-height: none;
+  margin-bottom: 0;
+  border-radius: 0;
+  object-fit: cover;
+  display: block;
+}
+
+.album-cell .media-placeholder {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0.4rem;
+  border-radius: 0;
+  border: none;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+}
+
+.album-more-overlay {
+  position: absolute;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.55);
+  color: #fff;
+  font-size: 1.5rem;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
 .message-image {
   display: block;
   width: 100%;
@@ -1245,6 +1314,11 @@ body {
   .message-bubble.has-media {
     max-width: 85%;
     padding: 4px;
+  }
+
+  .message-bubble.has-image.is-album {
+    width: min(300px, 85%);
+    max-width: 85%;
   }
 
   .message-form {
