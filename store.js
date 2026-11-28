@@ -12,7 +12,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 export const MAX_MESSAGES_PER_CHAT = 200;
-export const CHATS_PAGE_SIZE = 10;
+export const CHATS_PAGE_SIZE = 15;
 export const MESSAGES_PAGE_SIZE = 30;
 export const CACHE_MAX_MESSAGES_PER_CHAT = 50;
 export const CACHE_SAVE_DEBOUNCE_MS = 5000;
@@ -943,7 +943,7 @@ export function searchChats(query = '', limit = 20) {
 }
 
 /**
- * Devuelve una página de chats ordenados por actividad reciente (10 en 10 por defecto).
+ * Devuelve una página de chats ordenados por actividad reciente (15 en 15 por defecto).
  */
 export function getChatsPage(offset = 0, limit = CHATS_PAGE_SIZE, searchQuery = '') {
   const safeOffset = Math.max(0, Number.parseInt(offset, 10) || 0);
@@ -1384,7 +1384,7 @@ export function deleteSessionCache(filePath = activeCacheFile) {
 }
 
 /**
- * Devuelve el estado inicial paginado (primeros 10 chats) para sincronizar un navegador recién conectado.
+ * Devuelve el estado inicial paginado (primeros 15 chats) para sincronizar un navegador recién conectado.
  */
 export function getInitialState() {
   return getChatsPage(0, CHATS_PAGE_SIZE);

@@ -45,6 +45,7 @@ const elements = {
 
 const MAX_CLIENT_IMAGE_BYTES = 12 * 1024 * 1024;
 const ALBUM_GROUP_WINDOW_MS = 30000;
+const CHATS_PAGE_SIZE = 15;
 const DEFAULT_INPUT_PLACEHOLDER =
   'Escribe un mensaje... (Enter envía, Shift+Enter salto de línea)';
 
@@ -1372,7 +1373,10 @@ function requestMoreChats() {
     return;
   }
   state.isLoadingMoreChats = true;
-  socket.emit('chats:load-more', { offset: state.chats.length });
+  socket.emit('chats:load-more', {
+    offset: state.chats.length,
+    limit: CHATS_PAGE_SIZE,
+  });
 }
 
 function handleChatListScroll(event) {
