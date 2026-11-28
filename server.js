@@ -6,7 +6,6 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Server } from 'socket.io';
 import makeWASocket, {
-  Browsers,
   DisconnectReason,
   downloadMediaMessage,
   fetchLatestBaileysVersion,
@@ -699,7 +698,7 @@ async function startWhatsApp() {
   const sock = createWASocket({
     ...(version ? { version } : {}),
     auth: state,
-    browser: Browsers.windows('Desktop'),
+    browser: ['Windows', 'Chrome', '120.0.0'],
     syncFullHistory: true,
     shouldSyncHistoryMessage: () => true,
     logger: baileysLogger,

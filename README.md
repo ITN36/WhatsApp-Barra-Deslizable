@@ -5,7 +5,7 @@ Cliente web personal y ligero de WhatsApp para ejecución estrictamente local (`
 ## Características principales
 
 - **Sin base de datos:** historial reciente (hasta 50 mensajes por chat) y lista de conversaciones sincronizados en memoria RAM (`store.js`).
-- **Sincronización de historial estilo Desktop:** utiliza perfil de escritorio (`Browsers.windows('Desktop')`) con `syncFullHistory: true` para recibir conversaciones previas, contactos, nombres de grupos e historial reciente al vincular.
+- **Sincronización de historial estilo WhatsApp Web:** utiliza perfil `['Windows', 'Chrome', '120.0.0']` con `syncFullHistory: true` para recibir conversaciones previas, contactos, nombres de grupos e historial reciente al vincular.
 - **Texto e imágenes completas:** recibe y envía mensajes de texto e imágenes con o sin comentario (`caption`), adjunto desde archivo, pegado directo desde el portapapeles (`Ctrl + V`), vista previa y visor ampliado (*lightbox*).
 - **Persistencia local mínima:** la vinculación se guarda únicamente en `auth_info_baileys/` (excluida de Git por privacidad).
 - **Auto-actualización integrada desde GitHub:** detecta nuevas versiones publicadas en `main` y actualiza el código desde la interfaz sin borrar `auth_info_baileys/`.
