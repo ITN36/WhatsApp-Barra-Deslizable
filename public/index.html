@@ -3,277 +3,167 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>WhatsApp Local — Prueba Fase 2</title>
-    <style>
-      body {
-        font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-        max-width: 900px;
-        margin: 1.5rem auto;
-        padding: 0 1rem;
-        color: #1f2937;
-      }
-      header {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 1rem;
-        margin-bottom: 1rem;
-      }
-      #status {
-        font-weight: 600;
-      }
-      button {
-        padding: 0.45rem 0.85rem;
-        cursor: pointer;
-      }
-      #qr-container img {
-        width: 220px;
-        height: 220px;
-        border: 1px solid #d1d5db;
-        border-radius: 8px;
-        margin: 0.75rem 0;
-      }
-      .grid {
-        display: grid;
-        grid-template-columns: 1fr 1.5fr;
-        gap: 1rem;
-        margin-top: 1rem;
-      }
-      .panel {
-        border: 1px solid #d1d5db;
-        border-radius: 8px;
-        padding: 0.75rem;
-      }
-      ul {
-        list-style: none;
-        padding: 0;
-        margin: 0;
-      }
-      #chats-list li {
-        padding: 0.5rem;
-        border-bottom: 1px solid #e5e7eb;
-        cursor: pointer;
-      }
-      #chats-list li.active {
-        background: #eff6ff;
-        font-weight: 600;
-      }
-      #messages-list {
-        max-height: 300px;
-        overflow-y: auto;
-        margin-bottom: 0.75rem;
-      }
-      #messages-list li {
-        padding: 0.35rem 0;
-        border-bottom: 1px dashed #e5e7eb;
-        font-size: 0.92rem;
-      }
-      #send-form {
-        display: flex;
-        gap: 0.5rem;
-      }
-      #message-input {
-        flex: 1;
-        padding: 0.45rem;
-      }
-      .meta {
-        color: #6b7280;
-        font-size: 0.8rem;
-      }
-    </style>
+    <title>WhatsApp Local — Pantalla Dividida</title>
+    <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
-    <header>
-      <div>
-        <h1>Cliente de Prueba — Fase 2</h1>
-        <div id="status">Estado: conectando con Socket.io...</div>
+    <!-- Pantalla de vinculación QR -->
+    <div
+      id="qr-overlay"
+      class="qr-overlay"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="qr-title"
+    >
+      <div class="qr-card">
+        <div class="qr-brand">
+          <span class="brand-dot" aria-hidden="true"></span>
+          <h1 id="qr-title">WhatsApp Local</h1>
+        </div>
+        <p id="connection-status" class="qr-status">
+          Conectando con el servidor local...
+        </p>
+
+        <div class="qr-frame">
+          <img
+            id="qr-image"
+            alt="Código QR para vincular WhatsApp"
+            hidden
+          />
+          <div id="qr-placeholder" class="qr-placeholder">
+            Generando código QR...
+          </div>
+        </div>
+
+        <ol class="qr-steps">
+          <li>Abre <strong>WhatsApp</strong> en tu teléfono.</li>
+          <li>Ve a <strong>Dispositivos vinculados</strong> y toca <strong>Vincular un dispositivo</strong>.</li>
+          <li>Apunta la cámara hacia este código QR.</li>
+        </ol>
       </div>
-      <button id="logout-btn" type="button">Cerrar sesión</button>
-    </header>
+    </div>
 
-    <div id="qr-container"></div>
+    <!-- Contenedor principal en CSS Grid de dos columnas -->
+    <div id="app-container" class="app-container">
+      <!-- Panel lateral de chats -->
+      <aside id="sidebar-chats" class="sidebar-chats" aria-label="Lista de chats">
+        <header class="sidebar-header">
+          <div class="sidebar-title-wrap">
+            <h2 class="sidebar-title">Chats</h2>
+            <span id="chats-count" class="chats-count" aria-label="Cantidad de chats">0</span>
+          </div>
+          <button
+            id="btn-logout"
+            type="button"
+            class="icon-btn icon-btn-danger"
+            title="Cerrar sesión"
+            aria-label="Cerrar sesión de WhatsApp"
+          >
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>
+              <polyline points="16 17 21 12 16 7"></polyline>
+              <line x1="21" y1="12" x2="9" y2="12"></line>
+            </svg>
+          </button>
+        </header>
 
-    <div class="grid">
-      <section class="panel">
-        <h2>Chats activos (<span id="chats-count">0</span>)</h2>
-        <ul id="chats-list"></ul>
-      </section>
+        <div class="sidebar-search">
+          <input
+            id="chat-search"
+            type="search"
+            placeholder="Buscar chat..."
+            autocomplete="off"
+            aria-label="Buscar chat"
+          />
+        </div>
 
-      <section class="panel">
-        <h2 id="active-chat-title">Mensajes (selecciona un chat)</h2>
-        <ul id="messages-list"></ul>
-        <form id="send-form">
+        <div class="chat-list-wrapper">
+          <ul id="chat-list" class="chat-list" role="listbox" aria-label="Conversaciones"></ul>
+          <p id="chat-list-empty" class="empty-state">
+            No hay conversaciones disponibles todavía.
+          </p>
+        </div>
+      </aside>
+
+      <!-- Área principal de conversación -->
+      <main id="chat-main" class="chat-main" aria-label="Conversación activa">
+        <header class="chat-header">
+          <button
+            id="btn-toggle-sidebar"
+            type="button"
+            class="icon-btn"
+            title="Mostrar u ocultar lista de chats"
+            aria-label="Mostrar u ocultar lista de chats"
+            aria-controls="sidebar-chats"
+            aria-expanded="true"
+          >
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect>
+              <line x1="9" y1="3" x2="9" y2="21"></line>
+            </svg>
+          </button>
+
+          <div class="chat-header-meta">
+            <h2 id="active-chat-name" class="active-chat-name">Selecciona un chat</h2>
+            <span id="active-chat-subtitle" class="active-chat-subtitle">
+              Sin conversación activa
+            </span>
+          </div>
+        </header>
+
+        <section
+          id="messages-container"
+          class="messages-container"
+          aria-live="polite"
+          aria-label="Historial de mensajes"
+        >
+          <div id="messages-empty" class="messages-empty">
+            Selecciona una conversación de la lista para ver sus mensajes recientes.
+          </div>
+        </section>
+
+        <form id="message-form" class="message-form" autocomplete="off">
           <input
             id="message-input"
             type="text"
-            placeholder="Escribe un mensaje de prueba..."
+            placeholder="Escribe un mensaje..."
             disabled
+            aria-label="Escribe un mensaje"
           />
-          <button id="send-btn" type="submit" disabled>Enviar</button>
+          <button
+            id="btn-send"
+            type="submit"
+            class="send-btn"
+            disabled
+            aria-label="Enviar mensaje"
+            title="Enviar mensaje"
+          >
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="22" y1="2" x2="11" y2="13"></line>
+              <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
+            </svg>
+          </button>
         </form>
-      </section>
+      </main>
     </div>
 
     <script src="/socket.io/socket.io.js"></script>
     <script>
-      const statusEl = document.getElementById("status");
-      const qrContainer = document.getElementById("qr-container");
-      const logoutBtn = document.getElementById("logout-btn");
-      const chatsCountEl = document.getElementById("chats-count");
-      const chatsListEl = document.getElementById("chats-list");
-      const activeChatTitleEl = document.getElementById("active-chat-title");
-      const messagesListEl = document.getElementById("messages-list");
-      const sendForm = document.getElementById("send-form");
-      const messageInput = document.getElementById("message-input");
-      const sendBtn = document.getElementById("send-btn");
-
       const socket = io();
-      let chats = [];
-      let selectedChatId = null;
-
-      function formatTime(ts) {
-        return ts ? new Date(ts).toLocaleTimeString() : "";
-      }
-
-      function renderChats() {
-        chatsCountEl.textContent = String(chats.length);
-        chatsListEl.textContent = "";
-
-        for (const chat of chats) {
-          const li = document.createElement("li");
-          if (chat.id === selectedChatId) {
-            li.className = "active";
-          }
-
-          const title = document.createElement("div");
-          title.textContent =
-            chat.unreadCount > 0
-              ? `${chat.name} (${chat.unreadCount})`
-              : chat.name;
-
-          const preview = document.createElement("div");
-          preview.className = "meta";
-          preview.textContent = `${chat.lastMessage || "(sin mensajes de texto)"} · ${formatTime(chat.timestamp)}`;
-
-          li.append(title, preview);
-          li.addEventListener("click", () => {
-            selectedChatId = chat.id;
-            activeChatTitleEl.textContent = `Chat: ${chat.name}`;
-            messageInput.disabled = false;
-            sendBtn.disabled = false;
-            renderChats();
-            socket.emit("chat:select", chat.id);
-          });
-
-          chatsListEl.appendChild(li);
-        }
-      }
-
-      function appendMessageItem(msg) {
-        const li = document.createElement("li");
-        const sender = msg.fromMe ? "Tú" : "Contacto";
-        li.textContent = `[${formatTime(msg.timestamp)}] ${sender}: ${msg.text}`;
-        messagesListEl.appendChild(li);
-        messagesListEl.scrollTop = messagesListEl.scrollHeight;
-      }
-
-      function renderMessages(messages) {
-        messagesListEl.textContent = "";
-        for (const msg of messages) {
-          appendMessageItem(msg);
-        }
-      }
-
-      socket.on("connect", () => {
-        console.log("[socket] conectado:", socket.id);
-        statusEl.textContent = "Estado: conectado al servidor local. Esperando WhatsApp...";
-      });
-
       socket.on("qr", (qrDataUrl) => {
-        console.log("[socket] qr recibido");
-        statusEl.textContent = "Estado: escanea el código QR con WhatsApp.";
-        qrContainer.textContent = "";
-        const img = document.createElement("img");
-        img.src = qrDataUrl;
-        img.alt = "Código QR de WhatsApp";
-        qrContainer.appendChild(img);
+        const img = document.getElementById("qr-image");
+        const placeholder = document.getElementById("qr-placeholder");
+        const statusEl = document.getElementById("connection-status");
+        if (img) {
+          img.src = qrDataUrl;
+          img.hidden = false;
+        }
+        if (placeholder) placeholder.hidden = true;
+        if (statusEl) statusEl.textContent = "Escanea el código QR con WhatsApp.";
       });
-
       socket.on("status", (payload) => {
-        console.log("[socket] status:", payload);
-        if (payload?.connected) {
-          statusEl.textContent = "Estado: WhatsApp conectado.";
-          qrContainer.textContent = "";
-        } else if (payload?.relinking) {
-          statusEl.textContent =
-            payload.message || "Estado: cerrando sesión y generando nuevo QR...";
-          qrContainer.textContent = "";
-        } else if (payload?.loggedOut) {
-          statusEl.textContent =
-            payload.message || "Estado: sesión cerrada. Requiere nueva vinculación.";
-          qrContainer.textContent = "";
-        } else {
-          statusEl.textContent = "Estado: desconectado de WhatsApp.";
-        }
-      });
-
-      socket.on("chats:init", (incomingChats) => {
-        console.log("[socket] chats:init:", incomingChats);
-        chats = Array.isArray(incomingChats) ? incomingChats : [];
-        if (selectedChatId && !chats.some((c) => c.id === selectedChatId)) {
-          selectedChatId = null;
-          activeChatTitleEl.textContent = "Mensajes (selecciona un chat)";
-          messagesListEl.textContent = "";
-          messageInput.disabled = true;
-          sendBtn.disabled = true;
-        }
-        renderChats();
-      });
-
-      socket.on("chat:history", ({ chatId, messages }) => {
-        console.log("[socket] chat:history:", chatId, messages);
-        if (chatId === selectedChatId) {
-          renderMessages(Array.isArray(messages) ? messages : []);
-        }
-      });
-
-      socket.on("message:new", ({ chatId, message, chat }) => {
-        console.log("[socket] message:new:", { chatId, message, chat });
-        if (chat) {
-          const idx = chats.findIndex((c) => c.id === chat.id);
-          if (idx >= 0) {
-            chats[idx] = chat;
-          } else {
-            chats.unshift(chat);
-          }
-          chats.sort((a, b) => b.timestamp - a.timestamp);
-          renderChats();
-        }
-        if (chatId === selectedChatId && message) {
-          appendMessageItem(message);
-        }
-      });
-
-      socket.on("message:sent", (result) => {
-        console.log("[socket] message:sent:", result);
-        if (!result?.ok) {
-          statusEl.textContent = `Error al enviar: ${result?.error || "desconocido"}`;
-        }
-      });
-
-      sendForm.addEventListener("submit", (event) => {
-        event.preventDefault();
-        const text = messageInput.value.trim();
-        if (!selectedChatId || !text) {
-          return;
-        }
-        socket.emit("message:send", { chatId: selectedChatId, text });
-        messageInput.value = "";
-      });
-
-      logoutBtn.addEventListener("click", () => {
-        console.log("[socket] solicitando session:logout");
-        socket.emit("session:logout");
+        const overlay = document.getElementById("qr-overlay");
+        if (overlay) overlay.classList.toggle("hidden", Boolean(payload?.connected));
       });
     </script>
   </body>
