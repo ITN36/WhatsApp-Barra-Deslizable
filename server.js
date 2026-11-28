@@ -21,13 +21,13 @@ import {
   attachMediaUrl,
   canonicalizeChatId,
   clearStore,
+  getChatMessages,
   getChatMessagesPage,
   getChats,
   getChatsPage,
   getRawMessage,
   mapWAStatusToAck,
   markChatAsRead,
-  markMediaExpired,
   registerJidAlias,
   sanitizeMessageForClient,
   saveRawMessage,
@@ -746,6 +746,61 @@ io.on('connection', (socket) => {
     if (typeof ack === 'function') {
       ack(response);
     }
+  });
+
+  socket.on('media:retry', async (payload, ack) => {
+    const rawChatId = typeof payload?.chatId === 'string' ? payload.chatId.trim() : '';
+    const messageId =
+      typeof payload?.messageId === 'string' ? payload.messageId.trim() : '';
+    const chatId = canonicalizeChatId(rawChatId);
+
+    const reply = (result) => {
+      socket.emit('message:media-updated', result);
+      if (typeof ack === 'function') {
+        ack(result);
+      }
+    };
+
+    if (!chatId || !messageId) {
+      reply({
+        ok: false,
+        chatId: rawChatId,
+        messageId,
+        mediaUrl: null,
+        error: 'Se requiere chatId y messageId válidos.',
+      });
+      return;
+    }
+
+    const rawMessages = getChatMessages(chatId, { includeRaw: true });
+    const targetMsg = rawMessages.find((msg) => msg.id === messageId);
+
+    if (!targetMsg || targetMsg.type !== 'image') {
+      reply({
+        ok: false,
+        chatId,
+        messageId,
+        mediaUrl: null,
+        error: 'Mensaje de imagen no encontrado en memoria.',
+      });
+      return;
+    }
+
+    const [hydrated] = await hydrateMediaBatch(chatId, [targetMsg], {
+      forceRetry: true,
+    });
+
+    const hasResolvedImage = Boolean(hydrated?.mediaUrl && !hydrated?.isThumbnail);
+    const hasAnyImage = Boolean(hydrated?.mediaUrl);
+
+    reply({
+      ok: hasResolvedImage || hasAnyImage,
+      chatId,
+      messageId,
+      mediaUrl: hydrated?.mediaUrl || null,
+      isThumbnail: Boolean(hydrated?.isThumbnail),
+      mediaExpired: Boolean(hydrated?.mediaExpired),
+    });
   });
 
   socket.on('message:send', async (payload, ack) => {
