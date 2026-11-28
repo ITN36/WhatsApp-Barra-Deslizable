@@ -1,0 +1,24 @@
+# Dependencies
+node_modules/
+
+# Baileys local session state (credentials & keys)
+auth_info_baileys/
+
+# Environment variables
+.env
+.env.*
+
+# Temporary & session artifacts
+*.session
+*.session.json
+baileys_store*.json
+tmp/
+temp/
+
+# Logs
+*.log
+npm-debug.log*
+
+# OS files
+.DS_Store
+Thumbs.db

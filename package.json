@@ -1,0 +1,21 @@
+{
+  "name": "whatsapp-barra-deslizable",
+  "version": "0.1.0",
+  "description": "Cliente web personal de WhatsApp optimizado para pantalla dividida",
+  "type": "module",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "^7.0.0-rc14",
+    "express": "^5.3.0",
+    "pino": "^10.4.0",
+    "qrcode": "^1.5.4",
+    "socket.io": "^4.8.4"
+  }
+}
