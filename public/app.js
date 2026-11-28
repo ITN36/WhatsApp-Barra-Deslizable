@@ -235,15 +235,224 @@ function selectChat(chat) {
   socket.emit('chat:select', chat.id);
 }
 
+const SWIPE_THRESHOLD_PX = 60;
+const LEFT_EDGE_ZONE_PX = 45;
+const DRAG_LOCK_THRESHOLD_PX = 10;
+
+const gesture = {
+  active: false,
+  pointerId: null,
+  startX: 0,
+  startY: 0,
+  lastDeltaX: 0,
+  wasCollapsed: false,
+  sidebarWidth: 320,
+  axisLocked: false,
+  isDragging: false,
+  suppressNextClick: false,
+};
+
+function isSidebarCollapsed() {
+  return elements.appContainer.classList.contains('sidebar-collapsed');
+}
+
+function setSidebarCollapsed(collapsed) {
+  elements.appContainer.classList.toggle('sidebar-collapsed', Boolean(collapsed));
+  elements.appContainer.classList.remove('edge-hover');
+  elements.appContainer.style.removeProperty('--sidebar-drag-x');
+  elements.btnToggleSidebar.setAttribute('aria-expanded', String(!collapsed));
+}
+
 function toggleSidebar() {
-  const isCollapsed = elements.appContainer.classList.toggle('sidebar-collapsed');
-  elements.btnToggleSidebar.setAttribute('aria-expanded', String(!isCollapsed));
+  setSidebarCollapsed(!isSidebarCollapsed());
+}
+
+function hasActiveTextSelection() {
+  const selection = window.getSelection?.();
+  return Boolean(selection && selection.toString().trim().length > 0);
+}
+
+function getSidebarWidthPx() {
+  const measured = elements.sidebarChats.getBoundingClientRect().width;
+  if (measured > 40) {
+    return measured;
+  }
+  return Math.min(300, Math.round(window.innerWidth * 0.84)) || 320;
+}
+
+function shouldIgnoreSwipeStart(event) {
+  if (!elements.qrOverlay.classList.contains('hidden')) {
+    return true;
+  }
+  if (event.pointerType === 'mouse' && event.button !== 0) {
+    return true;
+  }
+  if (hasActiveTextSelection()) {
+    return true;
+  }
+
+  const target = event.target;
+  if (!(target instanceof Element)) {
+    return true;
+  }
+  if (target.closest('input, textarea, button, a, select')) {
+    return true;
+  }
+  // No interferir cuando el usuario arrastra con ratón para seleccionar texto en una burbuja
+  if (event.pointerType === 'mouse' && target.closest('.message-bubble')) {
+    return true;
+  }
+
+  return false;
+}
+
+function resetGesture() {
+  gesture.active = false;
+  gesture.pointerId = null;
+  gesture.axisLocked = false;
+  gesture.isDragging = false;
+  gesture.lastDeltaX = 0;
+  elements.appContainer.classList.remove('is-dragging');
+  elements.appContainer.style.removeProperty('--sidebar-drag-x');
+}
+
+function handlePointerDown(event) {
+  if (shouldIgnoreSwipeStart(event)) {
+    return;
+  }
+
+  const target = event.target;
+  const wasCollapsed = isSidebarCollapsed();
+
+  if (wasCollapsed) {
+    const nearLeftEdge = event.clientX < LEFT_EDGE_ZONE_PX;
+    const onHeader = Boolean(target.closest('.chat-header'));
+    if (!nearLeftEdge && !onHeader) {
+      return;
+    }
+  } else {
+    const insideWorkspace = Boolean(
+      target.closest('#sidebar-chats, #chat-main')
+    );
+    if (!insideWorkspace) {
+      return;
+    }
+  }
+
+  gesture.active = true;
+  gesture.pointerId = event.pointerId;
+  gesture.startX = event.clientX;
+  gesture.startY = event.clientY;
+  gesture.lastDeltaX = 0;
+  gesture.wasCollapsed = wasCollapsed;
+  gesture.sidebarWidth = getSidebarWidthPx();
+  gesture.axisLocked = false;
+  gesture.isDragging = false;
+}
+
+function handlePointerMove(event) {
+  if (!gesture.active) {
+    if (event.pointerType === 'mouse' && isSidebarCollapsed()) {
+      const nearHintEdge =
+        event.clientX >= 0 &&
+        event.clientX < 20 &&
+        elements.qrOverlay.classList.contains('hidden');
+      elements.appContainer.classList.toggle('edge-hover', nearHintEdge);
+    }
+    return;
+  }
+
+  if (event.pointerId !== gesture.pointerId) {
+    return;
+  }
+
+  if (hasActiveTextSelection()) {
+    resetGesture();
+    return;
+  }
+
+  const deltaX = event.clientX - gesture.startX;
+  const deltaY = event.clientY - gesture.startY;
+
+  if (!gesture.axisLocked) {
+    if (
+      Math.abs(deltaX) < DRAG_LOCK_THRESHOLD_PX &&
+      Math.abs(deltaY) < DRAG_LOCK_THRESHOLD_PX
+    ) {
+      return;
+    }
+
+    // Prioriza el scroll vertical natural de mensajes o lista de chats
+    if (Math.abs(deltaY) > Math.abs(deltaX)) {
+      resetGesture();
+      return;
+    }
+
+    const validDirection = gesture.wasCollapsed ? deltaX > 0 : deltaX < 0;
+    if (!validDirection) {
+      resetGesture();
+      return;
+    }
+
+    gesture.axisLocked = true;
+    gesture.isDragging = true;
+    elements.appContainer.classList.add('is-dragging');
+  }
+
+  gesture.lastDeltaX = deltaX;
+
+  const width = gesture.sidebarWidth;
+  const offset = gesture.wasCollapsed
+    ? Math.min(0, Math.max(-width, -width + deltaX))
+    : Math.min(0, Math.max(-width, deltaX));
+
+  elements.appContainer.style.setProperty('--sidebar-drag-x', `${offset}px`);
+}
+
+function handlePointerEnd(event) {
+  if (!gesture.active || event.pointerId !== gesture.pointerId) {
+    return;
+  }
+
+  const { isDragging, wasCollapsed, lastDeltaX } = gesture;
+  resetGesture();
+
+  if (!isDragging) {
+    return;
+  }
+
+  gesture.suppressNextClick = true;
+  setTimeout(() => {
+    gesture.suppressNextClick = false;
+  }, 0);
+
+  if (!wasCollapsed && lastDeltaX < -SWIPE_THRESHOLD_PX) {
+    setSidebarCollapsed(true);
+  } else if (wasCollapsed && lastDeltaX > SWIPE_THRESHOLD_PX) {
+    setSidebarCollapsed(false);
+  }
 }
 
 /* ===========================
    Eventos de Interfaz (DOM)
    =========================== */
 elements.btnToggleSidebar.addEventListener('click', toggleSidebar);
+
+elements.appContainer.addEventListener('pointerdown', handlePointerDown);
+window.addEventListener('pointermove', handlePointerMove, { passive: true });
+window.addEventListener('pointerup', handlePointerEnd);
+window.addEventListener('pointercancel', handlePointerEnd);
+
+elements.appContainer.addEventListener(
+  'click',
+  (event) => {
+    if (gesture.suppressNextClick) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  },
+  true
+);
 
 elements.chatSearch.addEventListener('input', (event) => {
   state.searchQuery = event.target.value;
