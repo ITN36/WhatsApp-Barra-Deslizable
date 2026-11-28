@@ -83,6 +83,18 @@
             No hay conversaciones disponibles todavía.
           </p>
         </div>
+
+        <footer class="sidebar-footer">
+          <span id="app-version" class="app-version">v1.0.0</span>
+          <button
+            id="btn-check-update"
+            type="button"
+            class="link-btn"
+            title="Buscar nuevas versiones en GitHub"
+          >
+            Buscar actualizaciones
+          </button>
+        </footer>
       </aside>
 
       <!-- Área principal de conversación -->
@@ -121,6 +133,26 @@
             <span id="network-status-label" class="network-status-label">Conectando...</span>
           </div>
         </header>
+
+        <div id="update-banner" class="update-banner" role="status" aria-live="polite" hidden>
+          <span id="update-banner-text" class="update-banner-text">
+            Nueva versión disponible
+          </span>
+          <div class="update-banner-actions">
+            <button id="btn-apply-update" type="button" class="update-btn">
+              Actualizar
+            </button>
+            <button
+              id="btn-dismiss-update"
+              type="button"
+              class="update-dismiss-btn"
+              aria-label="Ocultar aviso de actualización"
+              title="Más tarde"
+            >
+              ×
+            </button>
+          </div>
+        </div>
 
         <section
           id="messages-container"

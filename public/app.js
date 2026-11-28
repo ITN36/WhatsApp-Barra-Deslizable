@@ -17,6 +17,12 @@ const elements = {
   activeChatSubtitle: document.getElementById('active-chat-subtitle'),
   networkStatusPill: document.getElementById('network-status-pill'),
   networkStatusLabel: document.getElementById('network-status-label'),
+  appVersion: document.getElementById('app-version'),
+  btnCheckUpdate: document.getElementById('btn-check-update'),
+  updateBanner: document.getElementById('update-banner'),
+  updateBannerText: document.getElementById('update-banner-text'),
+  btnApplyUpdate: document.getElementById('btn-apply-update'),
+  btnDismissUpdate: document.getElementById('btn-dismiss-update'),
   messagesContainer: document.getElementById('messages-container'),
   messageForm: document.getElementById('message-form'),
   messageInput: document.getElementById('message-input'),
@@ -31,6 +37,9 @@ const state = {
   selectedChatId: null,
   renderedMessageIds: new Set(),
   isCompactViewport: window.innerWidth <= 650,
+  manualUpdateCheck: false,
+  reloadingAfterUpdate: false,
+  updateDismissed: false,
 };
 
 function toSafeText(value, fallback = '') {
@@ -729,6 +738,30 @@ elements.btnLogout.addEventListener('click', () => {
   socket.emit('session:logout');
 });
 
+elements.btnCheckUpdate?.addEventListener('click', () => {
+  state.manualUpdateCheck = true;
+  state.updateDismissed = false;
+  elements.btnCheckUpdate.disabled = true;
+  elements.btnCheckUpdate.textContent = 'Buscando...';
+  socket.emit('update:check');
+});
+
+elements.btnApplyUpdate?.addEventListener('click', () => {
+  elements.btnApplyUpdate.disabled = true;
+  elements.btnApplyUpdate.textContent = 'Actualizando...';
+  if (elements.btnDismissUpdate) {
+    elements.btnDismissUpdate.hidden = true;
+  }
+  socket.emit('update:apply');
+});
+
+elements.btnDismissUpdate?.addEventListener('click', () => {
+  state.updateDismissed = true;
+  if (elements.updateBanner) {
+    elements.updateBanner.hidden = true;
+  }
+});
+
 /* ===========================
    Eventos de Socket.io
    =========================== */
@@ -746,9 +779,115 @@ function syncChatListFromServer(incomingChats) {
 }
 
 socket.on('connect', () => {
+  if (state.reloadingAfterUpdate) {
+    window.location.reload();
+    return;
+  }
   updateNetworkStatusPill('connecting', 'Conectando...');
   elements.connectionStatus.textContent =
     'Conectado al servidor local. Esperando estado de WhatsApp...';
+});
+
+socket.on('update:status', (payload) => {
+  if (!payload) {
+    return;
+  }
+
+  if (payload.currentVersion && elements.appVersion) {
+    elements.appVersion.textContent = `v${toSafeText(payload.currentVersion)}`;
+  }
+
+  const stage = payload.stage;
+
+  if (stage === 'available' && !state.updateDismissed && elements.updateBanner) {
+    elements.updateBannerText.textContent = `Nueva versión v${toSafeText(
+      payload.latestVersion
+    )} disponible`;
+    elements.btnApplyUpdate.disabled = false;
+    elements.btnApplyUpdate.textContent = 'Actualizar';
+    if (elements.btnDismissUpdate) {
+      elements.btnDismissUpdate.hidden = false;
+    }
+    elements.updateBanner.hidden = false;
+    if (elements.btnCheckUpdate) {
+      elements.btnCheckUpdate.disabled = false;
+      elements.btnCheckUpdate.textContent = 'Buscar actualizaciones';
+    }
+    state.manualUpdateCheck = false;
+    return;
+  }
+
+  if (stage === 'up_to_date') {
+    if (elements.updateBanner && !state.reloadingAfterUpdate) {
+      elements.updateBanner.hidden = true;
+    }
+    if (state.manualUpdateCheck && elements.btnCheckUpdate) {
+      elements.btnCheckUpdate.disabled = false;
+      elements.btnCheckUpdate.textContent = 'Al día ✓';
+      setTimeout(() => {
+        if (elements.btnCheckUpdate) {
+          elements.btnCheckUpdate.textContent = 'Buscar actualizaciones';
+        }
+      }, 3000);
+    }
+    state.manualUpdateCheck = false;
+    return;
+  }
+
+  if (
+    stage === 'downloading' ||
+    stage === 'extracting' ||
+    stage === 'installing_files' ||
+    stage === 'installing_deps'
+  ) {
+    if (elements.updateBanner) {
+      elements.updateBanner.hidden = false;
+      elements.updateBannerText.textContent = toSafeText(
+        payload.message,
+        'Actualizando aplicación...'
+      );
+      elements.btnApplyUpdate.disabled = true;
+      elements.btnApplyUpdate.textContent = 'Actualizando...';
+      if (elements.btnDismissUpdate) {
+        elements.btnDismissUpdate.hidden = true;
+      }
+    }
+    return;
+  }
+
+  if (stage === 'restarting') {
+    state.reloadingAfterUpdate = true;
+    if (elements.updateBanner) {
+      elements.updateBanner.hidden = false;
+      elements.updateBannerText.textContent = toSafeText(
+        payload.message,
+        'Reiniciando para aplicar la nueva versión...'
+      );
+      elements.btnApplyUpdate.disabled = true;
+      elements.btnApplyUpdate.textContent = 'Reiniciando...';
+    }
+    return;
+  }
+
+  if (stage === 'error') {
+    if (elements.updateBanner) {
+      elements.updateBanner.hidden = false;
+      elements.updateBannerText.textContent = `Error al actualizar: ${toSafeText(
+        payload.error,
+        'intenta de nuevo'
+      )}`;
+      elements.btnApplyUpdate.disabled = false;
+      elements.btnApplyUpdate.textContent = 'Reintentar';
+      if (elements.btnDismissUpdate) {
+        elements.btnDismissUpdate.hidden = false;
+      }
+    }
+    if (elements.btnCheckUpdate) {
+      elements.btnCheckUpdate.disabled = false;
+      elements.btnCheckUpdate.textContent = 'Buscar actualizaciones';
+    }
+    state.manualUpdateCheck = false;
+  }
 });
 
 socket.on('disconnect', () => {

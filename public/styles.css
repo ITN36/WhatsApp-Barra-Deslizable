@@ -424,6 +424,113 @@ body {
   color: var(--text-secondary);
 }
 
+.sidebar-footer {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.55rem 0.85rem;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-panel);
+  font-size: 0.76rem;
+  color: var(--text-secondary);
+}
+
+.app-version {
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.link-btn {
+  border: none;
+  background: transparent;
+  padding: 0.15rem 0.25rem;
+  color: var(--accent);
+  font-size: 0.76rem;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.link-btn:hover:not(:disabled) {
+  color: var(--accent-hover);
+  text-decoration: underline;
+}
+
+.link-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+/* Banner discreto de auto-actualización */
+.update-banner {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  padding: 0.5rem 0.85rem;
+  background: rgba(0, 168, 132, 0.14);
+  border-bottom: 1px solid rgba(0, 168, 132, 0.34);
+  font-size: 0.82rem;
+  color: var(--text-primary);
+}
+
+.update-banner[hidden] {
+  display: none;
+}
+
+.update-banner-text {
+  min-width: 0;
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+
+.update-banner-actions {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.update-btn {
+  border: none;
+  border-radius: 7px;
+  padding: 0.32rem 0.68rem;
+  background: var(--accent);
+  color: var(--bg-app);
+  font-size: 0.78rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background-color 0.15s ease, opacity 0.15s ease;
+}
+
+.update-btn:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+
+.update-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.update-dismiss-btn {
+  width: 24px;
+  height: 24px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 1rem;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.update-dismiss-btn:hover {
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+}
+
 /* ===========================
    Área Principal de Conversación
    =========================== */
