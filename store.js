@@ -714,16 +714,41 @@ export function updateMessageStatus(rawChatId, messageId, status) {
   return { ...target };
 }
 
+function getStoredMessageCount(chatId) {
+  return messagesMap.get(chatId)?.length || 0;
+}
+
 /**
- * Devuelve todos los chats ordenados de más reciente a más antiguo (b.timestamp - a.timestamp).
+ * Devuelve todos los chats priorizando siempre conversaciones con mensajes reales o timestamp > 0
+ * sobre grupos/chats vacíos (timestamp === 0 y sin mensajes), ordenados de más reciente a más antiguo.
  */
 export function getChats() {
   return Array.from(chatsMap.values())
-    .map((chat) => ({ ...chat }))
+    .map((chat) => {
+      const messageCount = getStoredMessageCount(chat.id);
+      return {
+        ...chat,
+        hasMessages: messageCount > 0,
+      };
+    })
     .sort((a, b) => {
-      if (b.timestamp !== a.timestamp) {
-        return b.timestamp - a.timestamp;
+      const aHasRealActivity = a.hasMessages || (a.timestamp || 0) > 0;
+      const bHasRealActivity = b.hasMessages || (b.timestamp || 0) > 0;
+
+      if (aHasRealActivity !== bHasRealActivity) {
+        return bHasRealActivity ? 1 : -1;
       }
+
+      if ((b.timestamp || 0) !== (a.timestamp || 0)) {
+        return (b.timestamp || 0) - (a.timestamp || 0);
+      }
+
+      const countDiff =
+        getStoredMessageCount(b.id) - getStoredMessageCount(a.id);
+      if (countDiff !== 0) {
+        return countDiff;
+      }
+
       return (a.name || '').localeCompare(b.name || '');
     });
 }
