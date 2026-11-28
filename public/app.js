@@ -44,6 +44,7 @@ const elements = {
 };
 
 const MAX_CLIENT_IMAGE_BYTES = 12 * 1024 * 1024;
+const ALBUM_GROUP_WINDOW_MS = 30000;
 const DEFAULT_INPUT_PLACEHOLDER =
   'Escribe un mensaje... (Enter envía, Shift+Enter salto de línea)';
 
@@ -58,6 +59,7 @@ const state = {
   searchResults: null,
   searchTimer: null,
   selectedChatId: null,
+  activeMessages: [],
   renderedMessageIds: new Set(),
   loadedMessagesCount: 0,
   hasMoreMessages: false,
@@ -188,23 +190,47 @@ function stageImageFile(file) {
   reader.readAsDataURL(file);
 }
 
+function getRealCaption(text) {
+  const safe = toSafeText(text);
+  const trimmed = safe.trim();
+  return trimmed && trimmed !== '📷 Imagen' ? safe : '';
+}
+
 function collectChatImages() {
   const images = [];
+
+  if (state.activeMessages.length > 0) {
+    for (const msg of state.activeMessages) {
+      if (msg?.type === 'image' && isSafeImageDataUrl(msg.mediaUrl)) {
+        images.push({
+          messageId: msg.id || null,
+          mediaUrl: msg.mediaUrl,
+          caption: getRealCaption(msg.text),
+          isThumbnail: Boolean(msg.isThumbnail),
+        });
+      }
+    }
+    return images;
+  }
+
   for (const child of elements.messagesContainer.children) {
     if (!child.classList.contains('message-row')) {
       continue;
     }
-    const imgEl = child.querySelector('.message-image');
-    if (!imgEl || !isSafeImageDataUrl(imgEl.src)) {
-      continue;
+    const imgElements = child.querySelectorAll('.message-image');
+    for (const imgEl of imgElements) {
+      if (!isSafeImageDataUrl(imgEl.src)) {
+        continue;
+      }
+      const ownerEl = imgEl.closest('[data-message-id]') || child;
+      const captionEl = child.querySelector('.message-text');
+      images.push({
+        messageId: ownerEl.dataset.messageId || null,
+        mediaUrl: imgEl.src,
+        caption: captionEl ? captionEl.textContent || '' : '',
+        isThumbnail: imgEl.classList.contains('is-thumbnail'),
+      });
     }
-    const captionEl = child.querySelector('.message-text');
-    images.push({
-      messageId: child.dataset.messageId || null,
-      mediaUrl: imgEl.src,
-      caption: captionEl ? captionEl.textContent || '' : '',
-      isThumbnail: imgEl.classList.contains('is-thumbnail'),
-    });
   }
   return images;
 }
@@ -466,12 +492,204 @@ function renderChatList() {
 
 function renderEmptyMessages(text) {
   elements.messagesContainer.textContent = '';
+  state.activeMessages = [];
   state.renderedMessageIds.clear();
 
   const emptyEl = document.createElement('div');
   emptyEl.className = 'messages-empty';
   emptyEl.textContent = text;
   elements.messagesContainer.appendChild(emptyEl);
+}
+
+/**
+ * Agrupa 2 o más imágenes consecutivas del mismo remitente dentro de una ventana de 30s
+ * en un objeto virtual `type: 'album'` para renderizarlas en cuadrícula estilo WhatsApp Web.
+ */
+function groupConsecutiveImages(messages = []) {
+  if (!Array.isArray(messages) || messages.length === 0) {
+    return [];
+  }
+
+  const result = [];
+  let imageRun = [];
+
+  const flushImageRun = () => {
+    if (imageRun.length === 0) {
+      return;
+    }
+    if (imageRun.length === 1) {
+      result.push(imageRun[0]);
+    } else {
+      const lastItem = imageRun[imageRun.length - 1];
+      let firstCaption = '';
+      for (const item of imageRun) {
+        const candidate = getRealCaption(item.text);
+        if (candidate) {
+          firstCaption = candidate;
+          break;
+        }
+      }
+
+      result.push({
+        type: 'album',
+        id: lastItem.id,
+        fromMe: Boolean(imageRun[0].fromMe),
+        timestamp: lastItem.timestamp,
+        status: lastItem.status,
+        caption: firstCaption,
+        items: imageRun.slice(),
+      });
+    }
+    imageRun = [];
+  };
+
+  for (const msg of messages) {
+    if (!msg) {
+      continue;
+    }
+
+    if (msg.type === 'image') {
+      if (imageRun.length === 0) {
+        imageRun.push(msg);
+      } else {
+        const prev = imageRun[imageRun.length - 1];
+        const sameSender = Boolean(msg.fromMe) === Boolean(prev.fromMe);
+        const withinWindow =
+          Math.abs((msg.timestamp || 0) - (prev.timestamp || 0)) <=
+          ALBUM_GROUP_WINDOW_MS;
+
+        if (sameSender && withinWindow) {
+          imageRun.push(msg);
+        } else {
+          flushImageRun();
+          imageRun.push(msg);
+        }
+      }
+    } else {
+      flushImageRun();
+      result.push(msg);
+    }
+  }
+
+  flushImageRun();
+  return result;
+}
+
+function createMediaPlaceholderElement(msg, { compact = false } = {}) {
+  const placeholder = document.createElement('div');
+  placeholder.className = 'media-placeholder';
+
+  const statusText = document.createElement('span');
+  statusText.className = 'media-placeholder-text';
+  statusText.textContent = compact
+    ? '⚠️ Imagen'
+    : msg.mediaExpired
+      ? '⚠️ Imagen no disponible en historial'
+      : 'Imagen pendiente de descarga';
+
+  const retryBtn = document.createElement('button');
+  retryBtn.type = 'button';
+  retryBtn.className = 'media-retry-btn';
+  retryBtn.textContent = compact ? '🔄 Cargar' : '🔄 Cargar imagen';
+  retryBtn.addEventListener('click', (event) => {
+    event.stopPropagation();
+    if (!state.selectedChatId || !msg.id) {
+      return;
+    }
+    retryBtn.disabled = true;
+    retryBtn.textContent = 'Cargando...';
+    socket.emit('media:retry', {
+      chatId: state.selectedChatId,
+      messageId: msg.id,
+    });
+  });
+
+  placeholder.append(statusText, retryBtn);
+  return placeholder;
+}
+
+function renderAlbumBubble(album) {
+  const row = document.createElement('div');
+  row.className = `message-row ${album.fromMe ? 'from-me' : 'from-them'}`;
+  if (album.id) {
+    row.dataset.messageId = album.id;
+  }
+
+  const bubble = document.createElement('div');
+  bubble.className = 'message-bubble has-image has-media is-album';
+  if (album.id) {
+    bubble.dataset.messageId = album.id;
+  }
+
+  const items = Array.isArray(album.items) ? album.items : [];
+  const visibleItems = items.slice(0, 4);
+  const extraCount = Math.max(0, items.length - 4);
+  const gridCountClass = `count-${Math.min(4, Math.max(2, visibleItems.length))}`;
+
+  const grid = document.createElement('div');
+  grid.className = `album-grid ${gridCountClass}`;
+
+  visibleItems.forEach((item, index) => {
+    const cell = document.createElement('div');
+    cell.className = 'album-cell';
+    if (item.id) {
+      cell.dataset.messageId = item.id;
+    }
+
+    const itemCaption = getRealCaption(item.text);
+
+    if (isSafeImageDataUrl(item.mediaUrl)) {
+      cell.appendChild(
+        createBubbleImageElement(
+          item.mediaUrl,
+          itemCaption,
+          Boolean(item.isThumbnail),
+          item.id || null
+        )
+      );
+    } else {
+      cell.appendChild(createMediaPlaceholderElement(item, { compact: true }));
+    }
+
+    if (index === 3 && extraCount > 0) {
+      const overlay = document.createElement('div');
+      overlay.className = 'album-more-overlay';
+      overlay.textContent = `+${extraCount}`;
+      cell.appendChild(overlay);
+    }
+
+    grid.appendChild(cell);
+  });
+
+  bubble.appendChild(grid);
+
+  if (album.caption) {
+    const textEl = document.createElement('p');
+    textEl.className = 'message-text';
+    textEl.textContent = toSafeText(album.caption);
+    bubble.appendChild(textEl);
+  }
+
+  const metaEl = document.createElement('div');
+  metaEl.className = 'message-meta';
+
+  const timeEl = document.createElement('span');
+  timeEl.className = 'message-time';
+  timeEl.textContent = formatTime(album.timestamp);
+  metaEl.appendChild(timeEl);
+
+  if (album.fromMe) {
+    const ack = getAckDescriptor(album.status || 'sent');
+    const ackEl = document.createElement('span');
+    ackEl.className = `message-ack ${ack.className}`;
+    ackEl.textContent = ack.symbol;
+    ackEl.title = ack.title;
+    metaEl.appendChild(ackEl);
+  }
+
+  bubble.appendChild(metaEl);
+  row.appendChild(bubble);
+  return row;
 }
 
 function createBubbleImageElement(
@@ -496,6 +714,10 @@ function createBubbleImageElement(
 }
 
 function renderMessageBubble(msg) {
+  if (msg?.type === 'album') {
+    return renderAlbumBubble(msg);
+  }
+
   const row = document.createElement('div');
   row.className = `message-row ${msg.fromMe ? 'from-me' : 'from-them'}`;
   if (msg.id) {
@@ -511,9 +733,7 @@ function renderMessageBubble(msg) {
   const safeText = toSafeText(msg.text);
 
   if (msg.type === 'image') {
-    const trimmedText = safeText.trim();
-    const realCaption =
-      trimmedText && trimmedText !== '📷 Imagen' ? safeText : '';
+    const realCaption = getRealCaption(safeText);
 
     if (isSafeImageDataUrl(msg.mediaUrl)) {
       bubble.classList.add('has-image', 'has-media');
@@ -526,33 +746,7 @@ function renderMessageBubble(msg) {
         )
       );
     } else {
-      const placeholder = document.createElement('div');
-      placeholder.className = 'media-placeholder';
-
-      const statusText = document.createElement('span');
-      statusText.className = 'media-placeholder-text';
-      statusText.textContent = msg.mediaExpired
-        ? '⚠️ Imagen no disponible en historial'
-        : 'Imagen pendiente de descarga';
-
-      const retryBtn = document.createElement('button');
-      retryBtn.type = 'button';
-      retryBtn.className = 'media-retry-btn';
-      retryBtn.textContent = '🔄 Cargar imagen';
-      retryBtn.addEventListener('click', () => {
-        if (!state.selectedChatId || !msg.id) {
-          return;
-        }
-        retryBtn.disabled = true;
-        retryBtn.textContent = 'Cargando...';
-        socket.emit('media:retry', {
-          chatId: state.selectedChatId,
-          messageId: msg.id,
-        });
-      });
-
-      placeholder.append(statusText, retryBtn);
-      bubble.appendChild(placeholder);
+      bubble.appendChild(createMediaPlaceholderElement(msg));
     }
 
     if (realCaption) {
@@ -588,6 +782,20 @@ function renderMessageBubble(msg) {
   bubble.appendChild(metaEl);
   row.appendChild(bubble);
   return row;
+}
+
+function findMediaContainerByMessageId(messageId) {
+  if (!messageId) {
+    return null;
+  }
+  const targetId = String(messageId);
+  const albumCells = elements.messagesContainer.querySelectorAll('.album-cell');
+  for (const cell of albumCells) {
+    if (cell.dataset.messageId === targetId) {
+      return cell;
+    }
+  }
+  return findMessageRowByIds([targetId]);
 }
 
 function findMessageRowByIds(ids = []) {
@@ -648,15 +856,26 @@ function renderMessages(messages = []) {
   elements.messagesContainer.textContent = '';
   state.renderedMessageIds.clear();
 
-  const fragment = document.createDocumentFragment();
+  const deduped = [];
   for (const msg of messages) {
+    if (!msg) {
+      continue;
+    }
     if (msg.id) {
       if (state.renderedMessageIds.has(msg.id)) {
         continue;
       }
       state.renderedMessageIds.add(msg.id);
     }
-    fragment.appendChild(renderMessageBubble(msg));
+    deduped.push(msg);
+  }
+
+  state.activeMessages = deduped;
+  const grouped = groupConsecutiveImages(deduped);
+
+  const fragment = document.createDocumentFragment();
+  for (const entry of grouped) {
+    fragment.appendChild(renderMessageBubble(entry));
   }
 
   elements.messagesContainer.appendChild(fragment);
@@ -673,9 +892,7 @@ function prependOlderMessages(olderMessages = []) {
   const oldScrollHeight = container.scrollHeight;
   const oldScrollTop = container.scrollTop;
 
-  const fragment = document.createDocumentFragment();
-  let addedCount = 0;
-
+  const dedupedOlder = [];
   for (const msg of olderMessages) {
     if (!msg) {
       continue;
@@ -686,12 +903,19 @@ function prependOlderMessages(olderMessages = []) {
       }
       state.renderedMessageIds.add(msg.id);
     }
-    fragment.appendChild(renderMessageBubble(msg));
-    addedCount += 1;
+    dedupedOlder.push(msg);
   }
 
-  if (addedCount === 0) {
+  if (dedupedOlder.length === 0) {
     return;
+  }
+
+  state.activeMessages = [...dedupedOlder, ...state.activeMessages];
+  const groupedOlder = groupConsecutiveImages(dedupedOlder);
+
+  const fragment = document.createDocumentFragment();
+  for (const entry of groupedOlder) {
+    fragment.appendChild(renderMessageBubble(entry));
   }
 
   const emptyEl = container.querySelector('.messages-empty');
@@ -700,7 +924,7 @@ function prependOlderMessages(olderMessages = []) {
   }
 
   container.prepend(fragment);
-  state.loadedMessagesCount += addedCount;
+  state.loadedMessagesCount += dedupedOlder.length;
 
   // Mantiene exactamente la misma posición visual sin saltos bruscos hacia arriba
   const newScrollHeight = container.scrollHeight;
@@ -721,6 +945,7 @@ function appendMessage(msg) {
     state.renderedMessageIds.add(msg.id);
   }
 
+  state.activeMessages.push(msg);
   elements.messagesContainer.appendChild(renderMessageBubble(msg));
   state.loadedMessagesCount += 1;
   scrollMessagesToBottom(true);
@@ -1712,42 +1937,48 @@ socket.on('message:media-updated', ({ ok, chatId, messageId, mediaUrl, isThumbna
     return;
   }
 
-  const row = findMessageRowByIds([messageId]);
-  if (!row) {
-    return;
+  const storedMsg = state.activeMessages.find((m) => m.id === messageId);
+  if (storedMsg && ok !== false && isSafeImageDataUrl(mediaUrl)) {
+    storedMsg.mediaUrl = mediaUrl;
+    storedMsg.isThumbnail = Boolean(isThumbnail);
+    storedMsg.mediaExpired = false;
   }
 
-  const bubble = row.querySelector('.message-bubble');
-  if (!bubble) {
-    return;
-  }
-
-  const captionEl = bubble.querySelector('.message-text');
-  const captionText = captionEl ? captionEl.textContent || '' : '';
+  const targetNode = findMediaContainerByMessageId(messageId);
+  const isAlbumCell = Boolean(targetNode?.classList?.contains('album-cell'));
+  const host = isAlbumCell
+    ? targetNode
+    : targetNode?.querySelector('.message-bubble') || null;
 
   if (ok !== false && isSafeImageDataUrl(mediaUrl)) {
-    const existingImg = bubble.querySelector('img.message-image');
-    const placeholder = bubble.querySelector('.media-placeholder');
+    if (host) {
+      const existingImg = host.querySelector('img.message-image');
+      const placeholder = host.querySelector('.media-placeholder');
+      const captionText = storedMsg
+        ? getRealCaption(storedMsg.text)
+        : host.querySelector('.message-text')?.textContent || '';
 
-    bubble.classList.add('has-image', 'has-media');
-
-    if (existingImg) {
-      // Intercambio in-place para activar la transición suave de blur -> HD
-      existingImg.src = mediaUrl;
-      if (!isThumbnail) {
-        existingImg.classList.remove('is-thumbnail');
+      if (!isAlbumCell) {
+        host.classList.add('has-image', 'has-media');
       }
-    } else {
-      const freshImg = createBubbleImageElement(
-        mediaUrl,
-        captionText,
-        Boolean(isThumbnail),
-        messageId
-      );
-      if (placeholder) {
-        placeholder.replaceWith(freshImg);
+
+      if (existingImg) {
+        existingImg.src = mediaUrl;
+        if (!isThumbnail) {
+          existingImg.classList.remove('is-thumbnail');
+        }
       } else {
-        bubble.prepend(freshImg);
+        const freshImg = createBubbleImageElement(
+          mediaUrl,
+          captionText,
+          Boolean(isThumbnail),
+          messageId
+        );
+        if (placeholder) {
+          placeholder.replaceWith(freshImg);
+        } else {
+          host.prepend(freshImg);
+        }
       }
     }
 
@@ -1765,14 +1996,18 @@ socket.on('message:media-updated', ({ ok, chatId, messageId, mediaUrl, isThumbna
     return;
   }
 
-  const retryBtn = bubble.querySelector('.media-retry-btn');
-  const statusEl = bubble.querySelector('.media-placeholder-text');
-  if (retryBtn) {
-    retryBtn.disabled = false;
-    retryBtn.textContent = '🔄 Cargar imagen';
-  }
-  if (statusEl) {
-    statusEl.textContent = '⚠️ No se pudo descargar. Reintenta de nuevo';
+  if (host) {
+    const retryBtn = host.querySelector('.media-retry-btn');
+    const statusEl = host.querySelector('.media-placeholder-text');
+    if (retryBtn) {
+      retryBtn.disabled = false;
+      retryBtn.textContent = isAlbumCell ? '🔄 Cargar' : '🔄 Cargar imagen';
+    }
+    if (statusEl) {
+      statusEl.textContent = isAlbumCell
+        ? '⚠️ Reintentar'
+        : '⚠️ No se pudo descargar. Reintenta de nuevo';
+    }
   }
 });
 
