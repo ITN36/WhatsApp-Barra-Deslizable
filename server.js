@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { Server } from 'socket.io';
 import makeWASocket, {
   DisconnectReason,
+  downloadMediaMessage,
   fetchLatestBaileysVersion,
   useMultiFileAuthState,
 } from '@whiskeysockets/baileys';
@@ -15,6 +16,7 @@ import QRCode from 'qrcode';
 import {
   addMessage,
   clearStore,
+  extractImageFromWAMessage,
   extractTextFromWAMessage,
   getChatMessages,
   getChats,
@@ -41,6 +43,8 @@ const AUTH_DIR = path.join(__dirname, 'auth_info_baileys');
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const BASE_RECONNECT_DELAY_MS = 3000;
 const MAX_RECONNECT_DELAY_MS = 30000;
+const MAX_IMAGE_BYTES = 12 * 1024 * 1024;
+const baileysLogger = pino({ level: 'silent' });
 
 // Soporta tanto export default ESM (Baileys v7+) como interop CJS (Baileys v6)
 const createWASocket =
@@ -48,7 +52,9 @@ const createWASocket =
 
 const app = express();
 const httpServer = createServer(app);
-const io = new Server(httpServer);
+const io = new Server(httpServer, {
+  maxHttpBufferSize: 15 * 1024 * 1024,
+});
 
 app.use(express.static(PUBLIC_DIR));
 
@@ -148,36 +154,116 @@ function markMessagesReadSafely(keys = []) {
   });
 }
 
-function handleIncomingWAMessages(messages = [], { emitRealtime = false, incrementUnread = false } = {}) {
+function parseIncomingImagePayload(base64Data, fallbackMime = 'image/jpeg') {
+  if (typeof base64Data !== 'string' || !base64Data.trim()) {
+    return null;
+  }
+
+  let mimetype =
+    typeof fallbackMime === 'string' && fallbackMime.startsWith('image/')
+      ? fallbackMime
+      : 'image/jpeg';
+  let rawBase64 = base64Data.trim();
+
+  const dataUrlMatch = rawBase64.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/s);
+  if (dataUrlMatch) {
+    mimetype = dataUrlMatch[1];
+    rawBase64 = dataUrlMatch[2];
+  }
+
+  if (!mimetype.startsWith('image/')) {
+    return null;
+  }
+
+  const buffer = Buffer.from(rawBase64, 'base64');
+  if (buffer.length === 0 || buffer.length > MAX_IMAGE_BYTES) {
+    return null;
+  }
+
+  return {
+    buffer,
+    mimetype,
+    mediaUrl: `data:${mimetype};base64,${buffer.toString('base64')}`,
+  };
+}
+
+async function handleIncomingWAMessages(
+  messages = [],
+  { emitRealtime = false, incrementUnread = false, downloadImages = true } = {}
+) {
   let hasChanges = false;
 
   for (const msg of messages) {
     const chatId = msg?.key?.remoteJid;
-    const text = extractTextFromWAMessage(msg);
-
-    if (!chatId || !text) {
+    if (!chatId || !msg?.message) {
       continue;
     }
 
     const fromMe = Boolean(msg.key?.fromMe);
     const chatIsOpen = isChatOpenInAnyClient(chatId);
     const shouldCountUnread = incrementUnread && !fromMe && !chatIsOpen;
+    const baseOptions = {
+      pushName: msg.pushName,
+      incrementUnread: shouldCountUnread,
+      waKey: msg.key,
+    };
 
-    const result = addMessage(
-      chatId,
-      {
-        id: msg.key?.id,
-        fromMe,
-        text,
-        timestamp: msg.messageTimestamp,
-        status: fromMe ? mapWAStatusToAck(msg.status) || 'sent' : undefined,
-      },
-      {
-        pushName: msg.pushName,
-        incrementUnread: shouldCountUnread,
-        waKey: msg.key,
+    let result = { added: false, message: null, chat: null };
+    const imageInfo = extractImageFromWAMessage(msg);
+
+    if (imageInfo) {
+      if (downloadImages) {
+        try {
+          const buffer = await downloadMediaMessage(
+            msg,
+            'buffer',
+            {},
+            {
+              logger: baileysLogger,
+              reuploadRequest: activeSocket?.updateMediaMessage,
+            }
+          );
+
+          if (Buffer.isBuffer(buffer) && buffer.length > 0 && buffer.length <= MAX_IMAGE_BYTES) {
+            const mediaUrl = `data:${imageInfo.mimetype};base64,${buffer.toString('base64')}`;
+            result = addMessage(
+              chatId,
+              {
+                id: msg.key?.id,
+                fromMe,
+                type: 'image',
+                text: imageInfo.caption,
+                mediaUrl,
+                mimetype: imageInfo.mimetype,
+                timestamp: msg.messageTimestamp,
+                status: fromMe ? mapWAStatusToAck(msg.status) || 'sent' : undefined,
+              },
+              baseOptions
+            );
+          }
+        } catch (error) {
+          console.error('[WhatsApp] Error al descargar imagen entrante:', error.message);
+        }
       }
-    );
+    } else {
+      const text = extractTextFromWAMessage(msg);
+      if (!text) {
+        continue;
+      }
+
+      result = addMessage(
+        chatId,
+        {
+          id: msg.key?.id,
+          fromMe,
+          type: 'text',
+          text,
+          timestamp: msg.messageTimestamp,
+          status: fromMe ? mapWAStatusToAck(msg.status) || 'sent' : undefined,
+        },
+        baseOptions
+      );
+    }
 
     if (result.added) {
       hasChanges = true;
@@ -345,6 +431,103 @@ io.on('connection', (socket) => {
     }
   });
 
+  socket.on('message:send-image', async (payload, ack) => {
+    const chatId = typeof payload?.chatId === 'string' ? payload.chatId.trim() : '';
+    const caption = typeof payload?.caption === 'string' ? payload.caption.trim() : '';
+    const clientTempId =
+      typeof payload?.clientTempId === 'string' ? payload.clientTempId : null;
+
+    const respond = (response) => {
+      socket.emit('message:ack', response);
+      socket.emit('message:sent', response);
+      if (typeof ack === 'function') {
+        ack(response);
+      }
+    };
+
+    if (!chatId) {
+      respond({
+        ok: false,
+        clientTempId,
+        chatId,
+        status: 'error',
+        error: 'Se requiere chatId válido para enviar la imagen.',
+      });
+      return;
+    }
+
+    if (!activeSocket || !sessionState.connected) {
+      respond({
+        ok: false,
+        clientTempId,
+        chatId,
+        status: 'error',
+        error: 'WhatsApp no está conectado actualmente.',
+      });
+      return;
+    }
+
+    const parsed = parseIncomingImagePayload(payload?.base64Data, payload?.mimetype);
+    if (!parsed) {
+      respond({
+        ok: false,
+        clientTempId,
+        chatId,
+        status: 'error',
+        error: 'Imagen inválida o supera el tamaño máximo permitido (12 MB).',
+      });
+      return;
+    }
+
+    try {
+      const sentMsg = await activeSocket.sendMessage(chatId, {
+        image: parsed.buffer,
+        mimetype: parsed.mimetype,
+        caption,
+      });
+
+      const saved = addMessage(chatId, {
+        id: sentMsg?.key?.id,
+        fromMe: true,
+        type: 'image',
+        text: caption,
+        mediaUrl: parsed.mediaUrl,
+        mimetype: parsed.mimetype,
+        timestamp: sentMsg?.messageTimestamp ?? Date.now(),
+        status: 'sent',
+      });
+
+      const confirmation = {
+        ok: true,
+        clientTempId,
+        chatId,
+        messageId: saved.message?.id ?? null,
+        status: 'sent',
+        message: saved.message,
+        chat: saved.chat,
+      };
+      respond(confirmation);
+
+      if (saved.added) {
+        io.emit('message:new', {
+          chatId,
+          message: saved.message,
+          chat: saved.chat,
+        });
+      }
+      emitChatsUpdate();
+    } catch (error) {
+      console.error('[WhatsApp] Error al enviar imagen:', error.message);
+      respond({
+        ok: false,
+        clientTempId,
+        chatId,
+        status: 'error',
+        error: error.message || 'No se pudo enviar la imagen.',
+      });
+    }
+  });
+
   socket.on('session:logout', async (ack) => {
     if (isLoggingOut || isShuttingDown) {
       if (typeof ack === 'function') {
@@ -471,23 +654,24 @@ async function startWhatsApp() {
   const sock = createWASocket({
     ...(version ? { version } : {}),
     auth: state,
-    logger: pino({ level: 'silent' }),
+    logger: baileysLogger,
   });
 
   activeSocket = sock;
 
   sock.ev.on('creds.update', saveCreds);
 
-  sock.ev.on('messaging-history.set', ({ chats = [], contacts = [], messages = [] }) => {
+  sock.ev.on('messaging-history.set', async ({ chats = [], contacts = [], messages = [] }) => {
     if (sock !== activeSocket) {
       return;
     }
 
     upsertContacts(contacts);
     upsertChats(chats);
-    handleIncomingWAMessages(messages, {
+    await handleIncomingWAMessages(messages, {
       emitRealtime: false,
       incrementUnread: false,
+      downloadImages: false,
     });
     emitChatsInit();
   });
@@ -528,14 +712,15 @@ async function startWhatsApp() {
     emitChatsUpdate();
   });
 
-  sock.ev.on('messages.upsert', ({ messages = [], type }) => {
+  sock.ev.on('messages.upsert', async ({ messages = [], type }) => {
     if (sock !== activeSocket) {
       return;
     }
 
-    handleIncomingWAMessages(messages, {
+    await handleIncomingWAMessages(messages, {
       emitRealtime: true,
       incrementUnread: type === 'notify',
+      downloadImages: true,
     });
   });
 

@@ -32,22 +32,39 @@ export function normalizeTimestamp(rawTimestamp) {
 }
 
 /**
+ * Desenvuelve contenedores comunes de Baileys (ephemeralMessage, viewOnceMessage, etc.).
+ */
+export function unwrapWAMessageContent(waMessage) {
+  let content = waMessage?.message;
+  let guard = 0;
+
+  while (content && guard < 5) {
+    if (content.ephemeralMessage?.message) {
+      content = content.ephemeralMessage.message;
+    } else if (content.viewOnceMessage?.message) {
+      content = content.viewOnceMessage.message;
+    } else if (content.viewOnceMessageV2?.message) {
+      content = content.viewOnceMessageV2.message;
+    } else if (content.viewOnceMessageV2Extension?.message) {
+      content = content.viewOnceMessageV2Extension.message;
+    } else if (content.documentWithCaptionMessage?.message) {
+      content = content.documentWithCaptionMessage.message;
+    } else {
+      break;
+    }
+    guard += 1;
+  }
+
+  return content || null;
+}
+
+/**
  * Extrae únicamente texto plano de mensajes Baileys (conversation o extendedTextMessage).
  */
 export function extractTextFromWAMessage(waMessage) {
-  let content = waMessage?.message;
+  const content = unwrapWAMessageContent(waMessage);
   if (!content) {
     return null;
-  }
-
-  if (content.ephemeralMessage?.message) {
-    content = content.ephemeralMessage.message;
-  }
-  if (content.viewOnceMessage?.message) {
-    content = content.viewOnceMessage.message;
-  }
-  if (content.viewOnceMessageV2?.message) {
-    content = content.viewOnceMessageV2.message;
   }
 
   if (typeof content.conversation === 'string') {
@@ -59,6 +76,32 @@ export function extractTextFromWAMessage(waMessage) {
   }
 
   return null;
+}
+
+/**
+ * Detecta y extrae metadatos de un mensaje de imagen (imageMessage), incluyendo caption opcional.
+ */
+export function extractImageFromWAMessage(waMessage) {
+  const content = unwrapWAMessageContent(waMessage);
+  const imageMessage = content?.imageMessage;
+  if (!imageMessage) {
+    return null;
+  }
+
+  const mimetype =
+    typeof imageMessage.mimetype === 'string' &&
+    imageMessage.mimetype.startsWith('image/')
+      ? imageMessage.mimetype
+      : 'image/jpeg';
+
+  const caption =
+    typeof imageMessage.caption === 'string' ? imageMessage.caption : '';
+
+  return {
+    imageMessage,
+    caption,
+    mimetype,
+  };
 }
 
 /**
@@ -117,6 +160,17 @@ function sanitizeWAKey(rawKey) {
     fromMe: Boolean(rawKey.fromMe),
     ...(rawKey.participant ? { participant: rawKey.participant } : {}),
   };
+}
+
+function formatMessagePreview(message) {
+  if (!message) {
+    return '';
+  }
+  if (message.type === 'image') {
+    const caption = typeof message.text === 'string' ? message.text.trim() : '';
+    return caption ? `📷 ${caption}` : '📷 Imagen';
+  }
+  return message.text || '';
 }
 
 /**
@@ -199,15 +253,30 @@ export function upsertChats(chats = []) {
 }
 
 /**
- * Agrega un mensaje normalizado al historial del chat (máximo 50 recientes) y reordena la actividad del chat.
+ * Agrega un mensaje normalizado (texto o imagen) al historial del chat (máximo 50 recientes) y reordena la actividad.
  */
 export function addMessage(chatId, messageData, options = {}) {
   if (!isSupportedChatId(chatId)) {
     return { added: false, message: null, chat: null };
   }
 
+  const type = messageData?.type === 'image' ? 'image' : 'text';
   const text = typeof messageData?.text === 'string' ? messageData.text : '';
-  if (!text) {
+  const mediaUrl =
+    type === 'image' && typeof messageData?.mediaUrl === 'string'
+      ? messageData.mediaUrl
+      : null;
+  const mimetype =
+    type === 'image' && typeof messageData?.mimetype === 'string'
+      ? messageData.mimetype
+      : type === 'image'
+        ? 'image/jpeg'
+        : null;
+
+  if (type === 'text' && !text) {
+    return { added: false, message: null, chat: null };
+  }
+  if (type === 'image' && !mediaUrl) {
     return { added: false, message: null, chat: null };
   }
 
@@ -220,7 +289,9 @@ export function addMessage(chatId, messageData, options = {}) {
       messageData.id ||
       `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
     fromMe,
+    type,
     text,
+    ...(type === 'image' ? { mediaUrl, mimetype } : {}),
     timestamp: normalizeTimestamp(messageData.timestamp),
     ...(resolvedStatus ? { status: resolvedStatus } : {}),
   };
@@ -279,7 +350,7 @@ export function addMessage(chatId, messageData, options = {}) {
           ? existingChat.name
           : options.pushName
         : existingChat?.name,
-    lastMessage: latestMessage.text,
+    lastMessage: formatMessagePreview(latestMessage),
     timestamp: latestMessage.timestamp,
     unreadCount: shouldIncrementUnread
       ? (existingChat?.unreadCount ?? 0) + 1
