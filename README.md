@@ -4,36 +4,44 @@ Cliente web personal y ligero de WhatsApp para ejecución estrictamente local (`
 
 ## Características principales
 
-- **Sin base de datos:** historial reciente (últimos 50 mensajes por chat) y lista de conversaciones gestionados íntegramente en memoria RAM (`store.js`).
-- **Persistencia local mínima:** la vinculación de WhatsApp se guarda únicamente en archivos JSON dentro de `auth_info_baileys/` (excluida de Git por privacidad).
-- **Lanzador portable de doble clic (0 permisos de administrador):** `Iniciar WhatsApp.bat` descarga Node.js portable si el equipo no lo tiene, instala dependencias la primera vez, crea un acceso directo en el Escritorio y abre la app en ventana limpia sin pestañas.
-- **Auto-actualización integrada desde GitHub:** detecta nuevas versiones publicadas en `main` y permite actualizar con 1 clic desde la propia interfaz **sin perder la sesión (`auth_info_baileys/`)** ni volver a descargar el repositorio.
-- **Interfaz responsiva oscura:** CSS Grid nativo sin frameworks pesados ni CDNs externos, sin desbordamiento horizontal y optimizada para ventanas estrechas.
+- **Sin base de datos:** historial reciente (hasta 50 mensajes por chat) y lista de conversaciones sincronizados en memoria RAM (`store.js`).
+- **Sincronización de historial estilo Desktop:** utiliza perfil de escritorio (`Browsers.windows('Desktop')`) con `syncFullHistory: true` para recibir conversaciones previas, contactos, nombres de grupos e historial reciente al vincular.
+- **Texto e imágenes completas:** recibe y envía mensajes de texto e imágenes con o sin comentario (`caption`), adjunto desde archivo, pegado directo desde el portapapeles (`Ctrl + V`), vista previa y visor ampliado (*lightbox*).
+- **Persistencia local mínima:** la vinculación se guarda únicamente en `auth_info_baileys/` (excluida de Git por privacidad).
+- **Auto-actualización integrada desde GitHub:** detecta nuevas versiones publicadas en `main` y actualiza el código desde la interfaz sin borrar `auth_info_baileys/`.
+- **Interfaz responsiva oscura:** CSS Grid nativo sin frameworks pesados ni CDNs externos, optimizada para ventanas de `360px` a `650px` sin scroll horizontal.
 
-## Uso rápido para cualquier persona (Windows 11, sin conocimientos técnicos)
+## Requisitos e instalación recomendada en Windows 11
 
-1. Descarga el proyecto una única vez desde GitHub (**Code → Download ZIP**) y descomprímelo en una carpeta (por ejemplo en *Documentos*).
-2. Haz **doble clic** en **`Iniciar WhatsApp.bat`**.
-   - *(Si Windows SmartScreen muestra un aviso la primera vez, pulsa **Más información → Ejecutar de todas formas**. No pide permisos de administrador.)*
-   - La primera vez preparará todo automáticamente y creará un acceso directo **WhatsApp Barra Deslizable** en tu Escritorio.
-3. Escanea el código QR que aparece en la ventana con **WhatsApp → Dispositivos vinculados → Vincular un dispositivo**.
+> **Importante (Windows Smart App Control / MOTW):**  
+> Este proyecto **no incluye archivos `.bat` ni `.cmd`** porque Windows 11 Smart App Control suele bloquear scripts descargados desde archivos `.zip` de internet (marca *Mark of the Web*).  
+> Para evitar bloqueos, clona el repositorio con `git clone` y ejecuta directamente con **`npm start`** (que usa el binario oficial firmado de `node.exe`).
 
-### Cómo actualizar cuando haya mejoras nuevas
-- Cuando se publique una nueva versión en `main`, aparecerá un aviso discreto arriba dentro de la app: **`Nueva versión vX.Y.Z disponible — [Actualizar]`** (también puedes pulsar **Buscar actualizaciones** al pie del panel de chats).
-- Al pulsar **Actualizar**, la app descarga los cambios nuevos, conserva intacta tu sesión en `auth_info_baileys/`, reinicia el servidor y recarga la ventana automáticamente.
+### Requisitos
+- **Node.js** `>= 20.0.0` (LTS recomendado, binario oficial firmado)
+- **Git**
 
-## Uso para desarrolladores (terminal)
-
-Requisitos: **Node.js** `>= 20.0.0` (LTS recomendado).
-
-```bash
-npm install
-npm start
-```
-*(En PowerShell de Windows, si `npm.ps1` está restringido, usa `npm.cmd start` o `node server.js`.)*  
-Abre `http://localhost:3000` en tu navegador.
-
-Para publicar una nueva versión a los usuarios, incrementa `"version"` en `package.json` (por ejemplo `1.0.0` → `1.1.0`) y haz `git push` a `main`.
+### Instalación y arranque
+1. Clona el repositorio:
+   ```bash
+   git clone https://github.com/ITN36/Whatsapp-Barra-Deslizable.git
+   cd Whatsapp-Barra-Deslizable
+   ```
+2. Instala las dependencias:
+   ```bash
+   npm install
+   ```
+3. Inicia el servidor local:
+   ```bash
+   npm start
+   ```
+   *(Si PowerShell restringe `npm.ps1`, puedes ejecutar directamente `node server.js`.)*
+4. Abre tu navegador en:
+   ```text
+   http://localhost:3000
+   ```
+   *(Opcional: para abrirlo como ventana limpia sin barra de direcciones ni pestañas en Edge/Chrome, ejecuta `msedge --app=http://localhost:3000` o `chrome --app=http://localhost:3000`.)*
+5. Escanea el código QR mostrado en el navegador desde **WhatsApp → Dispositivos vinculados → Vincular un dispositivo**.
 
 ## Interacciones y atajos de teclado
 
@@ -42,25 +50,32 @@ Para publicar una nueva versión a los usuarios, incrementa `"version"` en `pack
 | **Ocultar barra de chats (*swipe*)** | Desliza hacia la izquierda (`> 60px`) con ratón, trackpad o pantalla táctil sobre el panel o el chat. |
 | **Mostrar barra de chats (*swipe*)** | Desliza hacia la derecha (`> 60px`) desde el borde izquierdo (`< 45px`) o sobre el encabezado del chat. |
 | **Alternar barra lateral** | Botón de panel en el encabezado superior o atajo `Ctrl + B` (`Cmd + B` en macOS). |
-| **Cerrar barra en modo compacto** | Tecla `Escape` cuando la ventana está en pantalla dividida (`<= 650px`). |
-| **Auto-colapso inteligente** | En ventanas estrechas (`<= 650px`), al abrir cualquier conversación la barra lateral se oculta automáticamente para dar el 100% del ancho al chat. |
-| **Enviar mensaje / salto de línea** | `Enter` envía el mensaje; `Shift + Enter` inserta un salto de línea. |
-| **Preferencia de sesión** | El estado manual de la barra (`collapsed` / `expanded`) se recuerda en `sessionStorage` durante la sesión del navegador. |
-| **Cerrar sesión limpia** | Botón de cierre de sesión en el panel lateral: desvincula el dispositivo, limpia la memoria RAM y elimina `auth_info_baileys/` para generar un nuevo QR. |
+| **Cerrar conversación / visor** | Tecla `Escape`: cierra el visor de imagen si está abierto; si no, cierra el chat activo y despliega automáticamente la barra de chats en modo pantalla dividida (`<= 650px`). |
+| **Auto-colapso inteligente** | En ventanas estrechas (`<= 650px`), al abrir una conversación la barra lateral se oculta automáticamente para dar el 100% del ancho al chat. |
+| **Enviar mensaje / salto de línea** | `Enter` envía el mensaje (o la imagen en vista previa); `Shift + Enter` inserta un salto de línea. |
+| **Enviar imágenes** | Botón de clip junto al cuadro de texto o pega cualquier captura/imagen con `Ctrl + V` directamente en el input. |
+| **Cerrar sesión limpia** | Botón de salida en el panel lateral: desvincula el dispositivo, limpia memoria RAM y elimina `auth_info_baileys/` para generar un nuevo QR. |
+
+## Actualización de versiones
+
+Cuando se publique una nueva versión en `main`, aparecerá un aviso discreto dentro de la app (**`Nueva versión vX.Y.Z disponible — [Actualizar]`**). También puedes actualizar manualmente en cualquier momento desde la terminal con:
+
+```bash
+git pull origin main
+npm install
+npm start
+```
 
 ## Estructura del proyecto
 
 ```text
-├── Iniciar WhatsApp.bat   # Lanzador de doble clic para Windows (sin permisos de admin)
-├── scripts/
-│   └── launcher.ps1       # Runtime Node portable, acceso directo y reinicio automático
-├── updater.js             # Auto-actualizador desde GitHub (protege auth_info_baileys/)
-├── server.js              # Servidor HTTP local (Express + Socket.io + Baileys)
-├── store.js               # Almacén en memoria RAM para chats y últimos 50 mensajes
+├── server.js          # Servidor HTTP local (Express + Socket.io + Baileys)
+├── store.js           # Almacén en memoria RAM para chats, contactos y últimos 50 mensajes
+├── updater.js         # Auto-actualizador desde GitHub (protege auth_info_baileys/)
 ├── public/
-│   ├── index.html         # Maquetación semántica, overlay QR y banner de actualización
-│   ├── styles.css         # Tema oscuro responsivo, drawer 60fps y ajustes <= 650px / <= 500px
-│   └── app.js             # Cliente Socket.io, gestos Pointer Events, auto-colapso y updater UI
-├── package.json           # Configuración ESM, versión actual y scripts
-└── .gitignore             # Excluye node_modules/, auth_info_baileys/, runtime/ y .env
+│   ├── index.html     # Maquetación semántica, overlay QR, previsualización y lightbox
+│   ├── styles.css     # Tema oscuro responsivo, drawer 60fps y ajustes <= 650px / <= 500px
+│   └── app.js         # Cliente Socket.io, gestos Pointer Events, imágenes y atajos
+├── package.json       # Configuración ESM y script npm start
+└── .gitignore         # Excluye node_modules/, auth_info_baileys/ y .env
 ```
