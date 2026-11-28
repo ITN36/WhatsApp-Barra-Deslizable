@@ -35,6 +35,9 @@ const elements = {
   messageInput: document.getElementById('message-input'),
   btnSend: document.getElementById('btn-send'),
   imageLightbox: document.getElementById('image-lightbox'),
+  lightboxCounter: document.getElementById('lightbox-counter'),
+  btnLightboxPrev: document.getElementById('btn-lightbox-prev'),
+  btnLightboxNext: document.getElementById('btn-lightbox-next'),
   btnCloseLightbox: document.getElementById('btn-close-lightbox'),
   lightboxImage: document.getElementById('lightbox-image'),
   lightboxCaption: document.getElementById('lightbox-caption'),
@@ -64,6 +67,9 @@ const state = {
   reloadingAfterUpdate: false,
   updateDismissed: false,
   pendingImage: null,
+  chatImages: [],
+  currentImageIndex: -1,
+  lightboxRetriedIds: new Set(),
 };
 
 function toSafeText(value, fallback = '') {
@@ -182,13 +188,39 @@ function stageImageFile(file) {
   reader.readAsDataURL(file);
 }
 
-function openImageLightbox(mediaUrl, caption = '') {
-  if (!elements.imageLightbox || !isSafeImageDataUrl(mediaUrl)) {
+function collectChatImages() {
+  const images = [];
+  for (const child of elements.messagesContainer.children) {
+    if (!child.classList.contains('message-row')) {
+      continue;
+    }
+    const imgEl = child.querySelector('.message-image');
+    if (!imgEl || !isSafeImageDataUrl(imgEl.src)) {
+      continue;
+    }
+    const captionEl = child.querySelector('.message-text');
+    images.push({
+      messageId: child.dataset.messageId || null,
+      mediaUrl: imgEl.src,
+      caption: captionEl ? captionEl.textContent || '' : '',
+      isThumbnail: imgEl.classList.contains('is-thumbnail'),
+    });
+  }
+  return images;
+}
+
+function renderCurrentLightboxSlide() {
+  const total = state.chatImages.length;
+  if (total === 0 || state.currentImageIndex < 0 || state.currentImageIndex >= total) {
+    closeImageLightbox();
     return;
   }
 
-  elements.lightboxImage.src = mediaUrl;
-  const safeCaption = toSafeText(caption).trim();
+  const slide = state.chatImages[state.currentImageIndex];
+  elements.lightboxImage.src = slide.mediaUrl;
+  elements.lightboxImage.alt = slide.caption || 'Imagen ampliada';
+
+  const safeCaption = toSafeText(slide.caption).trim();
   if (safeCaption) {
     elements.lightboxCaption.textContent = safeCaption;
     elements.lightboxCaption.hidden = false;
@@ -197,7 +229,80 @@ function openImageLightbox(mediaUrl, caption = '') {
     elements.lightboxCaption.hidden = true;
   }
 
+  if (elements.lightboxCounter) {
+    elements.lightboxCounter.textContent = `${state.currentImageIndex + 1} / ${total}`;
+  }
+
+  const showNav = total > 1;
+  if (elements.btnLightboxPrev) {
+    elements.btnLightboxPrev.hidden = !showNav;
+    elements.btnLightboxPrev.disabled = state.currentImageIndex <= 0;
+  }
+  if (elements.btnLightboxNext) {
+    elements.btnLightboxNext.hidden = !showNav;
+    elements.btnLightboxNext.disabled = state.currentImageIndex >= total - 1;
+  }
+
+  // Si la imagen abierta todavía es miniatura, solicita hidratación HD en tiempo real
+  if (
+    slide.isThumbnail &&
+    slide.messageId &&
+    state.selectedChatId &&
+    !state.lightboxRetriedIds.has(slide.messageId)
+  ) {
+    state.lightboxRetriedIds.add(slide.messageId);
+    socket.emit('media:retry', {
+      chatId: state.selectedChatId,
+      messageId: slide.messageId,
+    });
+  }
+}
+
+function navigateLightbox(step) {
+  if (!isImageLightboxOpen() || state.chatImages.length <= 1) {
+    return;
+  }
+  const nextIndex = state.currentImageIndex + step;
+  if (nextIndex < 0 || nextIndex >= state.chatImages.length) {
+    return;
+  }
+  state.currentImageIndex = nextIndex;
+  renderCurrentLightboxSlide();
+}
+
+function openImageLightbox(mediaUrl, caption = '', messageId = null) {
+  if (!elements.imageLightbox || !isSafeImageDataUrl(mediaUrl)) {
+    return;
+  }
+
+  const images = collectChatImages();
+  let matchedIndex = -1;
+
+  if (messageId) {
+    matchedIndex = images.findIndex((item) => item.messageId === messageId);
+  }
+  if (matchedIndex < 0) {
+    matchedIndex = images.findIndex((item) => item.mediaUrl === mediaUrl);
+  }
+
+  if (matchedIndex < 0) {
+    state.chatImages = [
+      {
+        messageId,
+        mediaUrl,
+        caption: toSafeText(caption),
+        isThumbnail: false,
+      },
+    ];
+    state.currentImageIndex = 0;
+  } else {
+    state.chatImages = images;
+    state.currentImageIndex = matchedIndex;
+  }
+
+  state.lightboxRetriedIds.clear();
   elements.imageLightbox.hidden = false;
+  renderCurrentLightboxSlide();
 }
 
 function closeImageLightbox() {
@@ -208,6 +313,18 @@ function closeImageLightbox() {
   elements.lightboxImage.removeAttribute('src');
   elements.lightboxCaption.textContent = '';
   elements.lightboxCaption.hidden = true;
+  if (elements.lightboxCounter) {
+    elements.lightboxCounter.textContent = '';
+  }
+  if (elements.btnLightboxPrev) {
+    elements.btnLightboxPrev.hidden = true;
+  }
+  if (elements.btnLightboxNext) {
+    elements.btnLightboxNext.hidden = true;
+  }
+  state.chatImages = [];
+  state.currentImageIndex = -1;
+  state.lightboxRetriedIds.clear();
 }
 
 function autoResizeMessageInput() {
@@ -357,7 +474,12 @@ function renderEmptyMessages(text) {
   elements.messagesContainer.appendChild(emptyEl);
 }
 
-function createBubbleImageElement(mediaUrl, captionText, isThumbnail = false) {
+function createBubbleImageElement(
+  mediaUrl,
+  captionText,
+  isThumbnail = false,
+  messageId = null
+) {
   const imgEl = document.createElement('img');
   imgEl.className = 'message-image';
   if (isThumbnail) {
@@ -367,7 +489,7 @@ function createBubbleImageElement(mediaUrl, captionText, isThumbnail = false) {
   imgEl.alt = captionText || 'Imagen de WhatsApp';
   imgEl.loading = 'lazy';
   imgEl.addEventListener('click', () => {
-    openImageLightbox(mediaUrl, captionText);
+    openImageLightbox(mediaUrl, captionText, messageId);
   });
   return imgEl;
 }
@@ -392,7 +514,12 @@ function renderMessageBubble(msg) {
     if (isSafeImageDataUrl(msg.mediaUrl)) {
       bubble.classList.add('has-media');
       bubble.appendChild(
-        createBubbleImageElement(msg.mediaUrl, realCaption, Boolean(msg.isThumbnail))
+        createBubbleImageElement(
+          msg.mediaUrl,
+          realCaption,
+          Boolean(msg.isThumbnail),
+          msg.id || null
+        )
       );
     } else {
       const placeholder = document.createElement('div');
@@ -878,6 +1005,25 @@ function handleGlobalKeydown(event) {
     return;
   }
 
+  if (isImageLightboxOpen()) {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      closeImageLightbox();
+      return;
+    }
+    if (event.key === 'ArrowLeft') {
+      event.preventDefault();
+      navigateLightbox(-1);
+      return;
+    }
+    if (event.key === 'ArrowRight') {
+      event.preventDefault();
+      navigateLightbox(1);
+      return;
+    }
+    return;
+  }
+
   const isToggleShortcut =
     (event.ctrlKey || event.metaKey) &&
     !event.altKey &&
@@ -890,12 +1036,6 @@ function handleGlobalKeydown(event) {
   }
 
   if (event.key === 'Escape') {
-    if (isImageLightboxOpen()) {
-      event.preventDefault();
-      closeImageLightbox();
-      return;
-    }
-
     if (state.selectedChatId) {
       event.preventDefault();
       clearActiveChat({ notifyServer: true });
@@ -1136,6 +1276,8 @@ elements.messageInput.addEventListener('paste', (event) => {
 });
 
 elements.btnCloseLightbox?.addEventListener('click', closeImageLightbox);
+elements.btnLightboxPrev?.addEventListener('click', () => navigateLightbox(-1));
+elements.btnLightboxNext?.addEventListener('click', () => navigateLightbox(1));
 
 elements.imageLightbox?.addEventListener('click', (event) => {
   if (event.target === elements.imageLightbox) {
@@ -1585,7 +1727,8 @@ socket.on('message:media-updated', ({ ok, chatId, messageId, mediaUrl, isThumbna
     const freshImg = createBubbleImageElement(
       mediaUrl,
       captionText,
-      Boolean(isThumbnail)
+      Boolean(isThumbnail),
+      messageId
     );
 
     bubble.classList.add('has-media');
@@ -1595,6 +1738,20 @@ socket.on('message:media-updated', ({ ok, chatId, messageId, mediaUrl, isThumbna
       existingImg.replaceWith(freshImg);
     } else {
       bubble.prepend(freshImg);
+    }
+
+    // Actualiza en vivo el slide del lightbox si está abierto en esta imagen
+    if (isImageLightboxOpen()) {
+      const slideIndex = state.chatImages.findIndex(
+        (item) => item.messageId === messageId
+      );
+      if (slideIndex >= 0) {
+        state.chatImages[slideIndex].mediaUrl = mediaUrl;
+        state.chatImages[slideIndex].isThumbnail = Boolean(isThumbnail);
+        if (slideIndex === state.currentImageIndex) {
+          elements.lightboxImage.src = mediaUrl;
+        }
+      }
     }
     return;
   }
