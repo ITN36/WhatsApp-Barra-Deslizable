@@ -3,6 +3,7 @@ export const MAX_MESSAGES_PER_CHAT = 50;
 const chatsMap = new Map();
 const messagesMap = new Map();
 const contactsMap = new Map();
+const unreadKeysMap = new Map();
 
 /**
  * Normaliza timestamps de Baileys (number, BigInt o protobuf Long) a milisegundos epoch.
@@ -60,6 +61,30 @@ export function extractTextFromWAMessage(waMessage) {
   return null;
 }
 
+/**
+ * Traduce códigos numéricos de estado de Baileys a etiquetas limpias para el cliente.
+ */
+export function mapWAStatusToAck(waStatus) {
+  if (typeof waStatus === 'string') {
+    return waStatus;
+  }
+  switch (waStatus) {
+    case 0:
+      return 'error';
+    case 1:
+      return 'pending';
+    case 2:
+      return 'sent';
+    case 3:
+      return 'delivered';
+    case 4:
+    case 5:
+      return 'read';
+    default:
+      return null;
+  }
+}
+
 function isSupportedChatId(chatId) {
   return (
     typeof chatId === 'string' &&
@@ -80,6 +105,18 @@ function resolveChatName(chatId, preferredName, existingName) {
     contactName ||
     fallbackNameFromJid(chatId)
   );
+}
+
+function sanitizeWAKey(rawKey) {
+  if (!rawKey?.remoteJid || !rawKey?.id) {
+    return null;
+  }
+  return {
+    remoteJid: rawKey.remoteJid,
+    id: rawKey.id,
+    fromMe: Boolean(rawKey.fromMe),
+    ...(rawKey.participant ? { participant: rawKey.participant } : {}),
+  };
 }
 
 /**
@@ -162,7 +199,7 @@ export function upsertChats(chats = []) {
 }
 
 /**
- * Agrega un mensaje normalizado al historial del chat (máximo 50 recientes) y sincroniza el resumen del chat.
+ * Agrega un mensaje normalizado al historial del chat (máximo 50 recientes) y reordena la actividad del chat.
  */
 export function addMessage(chatId, messageData, options = {}) {
   if (!isSupportedChatId(chatId)) {
@@ -174,13 +211,18 @@ export function addMessage(chatId, messageData, options = {}) {
     return { added: false, message: null, chat: null };
   }
 
+  const fromMe = Boolean(messageData.fromMe);
+  const resolvedStatus =
+    messageData.status || (fromMe ? 'sent' : undefined);
+
   const normalizedMessage = {
     id:
       messageData.id ||
       `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-    fromMe: Boolean(messageData.fromMe),
+    fromMe,
     text,
     timestamp: normalizeTimestamp(messageData.timestamp),
+    ...(resolvedStatus ? { status: resolvedStatus } : {}),
   };
 
   let list = messagesMap.get(chatId);
@@ -191,6 +233,9 @@ export function addMessage(chatId, messageData, options = {}) {
 
   const duplicate = list.find((item) => item.id === normalizedMessage.id);
   if (duplicate) {
+    if (resolvedStatus && duplicate.status !== resolvedStatus) {
+      duplicate.status = resolvedStatus;
+    }
     return {
       added: false,
       message: { ...duplicate },
@@ -207,13 +252,29 @@ export function addMessage(chatId, messageData, options = {}) {
 
   const existingChat = chatsMap.get(chatId);
   const latestMessage = list[list.length - 1];
-  const shouldIncrementUnread =
-    Boolean(options.incrementUnread) && !normalizedMessage.fromMe;
+  const shouldIncrementUnread = Boolean(options.incrementUnread) && !fromMe;
+
+  if (shouldIncrementUnread) {
+    const cleanKey = sanitizeWAKey(options.waKey);
+    if (cleanKey) {
+      let keys = unreadKeysMap.get(chatId);
+      if (!keys) {
+        keys = [];
+        unreadKeysMap.set(chatId, keys);
+      }
+      if (!keys.some((k) => k.id === cleanKey.id)) {
+        keys.push(cleanKey);
+        if (keys.length > MAX_MESSAGES_PER_CHAT) {
+          keys.splice(0, keys.length - MAX_MESSAGES_PER_CHAT);
+        }
+      }
+    }
+  }
 
   const updatedChat = upsertChat({
     id: chatId,
     name:
-      !normalizedMessage.fromMe && options.pushName
+      !fromMe && options.pushName
         ? existingChat?.name && existingChat.name !== fallbackNameFromJid(chatId)
           ? existingChat.name
           : options.pushName
@@ -230,6 +291,28 @@ export function addMessage(chatId, messageData, options = {}) {
     message: { ...normalizedMessage },
     chat: updatedChat,
   };
+}
+
+/**
+ * Actualiza el estado de entrega/lectura de un mensaje en memoria.
+ */
+export function updateMessageStatus(chatId, messageId, status) {
+  if (!isSupportedChatId(chatId) || !messageId || !status) {
+    return null;
+  }
+
+  const list = messagesMap.get(chatId);
+  if (!list) {
+    return null;
+  }
+
+  const target = list.find((msg) => msg.id === messageId);
+  if (!target) {
+    return null;
+  }
+
+  target.status = status;
+  return { ...target };
 }
 
 /**
@@ -254,16 +337,25 @@ export function getChatMessages(chatId) {
 }
 
 /**
- * Reinicia el contador de no leídos en memoria al seleccionar un chat.
+ * Reinicia el contador de no leídos en memoria al seleccionar un chat y devuelve las claves pendientes de lectura.
  */
 export function markChatAsRead(chatId) {
   const existing = chatsMap.get(chatId);
+  const readKeys = unreadKeysMap.get(chatId) || [];
+  unreadKeysMap.delete(chatId);
+
   if (!existing) {
-    return null;
+    return { chat: null, readKeys };
   }
 
+  const hadUnread = existing.unreadCount > 0;
   existing.unreadCount = 0;
-  return { ...existing };
+
+  return {
+    chat: { ...existing },
+    hadUnread,
+    readKeys,
+  };
 }
 
 /**
@@ -282,4 +374,5 @@ export function clearStore() {
   chatsMap.clear();
   messagesMap.clear();
   contactsMap.clear();
+  unreadKeysMap.clear();
 }

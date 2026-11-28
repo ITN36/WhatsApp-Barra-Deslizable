@@ -18,7 +18,9 @@ import {
   getChatMessages,
   getChats,
   getInitialState,
+  mapWAStatusToAck,
   markChatAsRead,
+  updateMessageStatus,
   upsertChats,
   upsertContacts,
 } from './store.js';
@@ -66,7 +68,31 @@ function emitChatsInit(target = io) {
   target.emit('chats:init', getInitialState().chats);
 }
 
+function emitChatsUpdate(target = io) {
+  target.emit('chats:update', getChats());
+}
+
+function isChatOpenInAnyClient(chatId) {
+  for (const connectedSocket of io.sockets.sockets.values()) {
+    if (connectedSocket.data?.activeChatId === chatId) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function markMessagesReadSafely(keys = []) {
+  if (!activeSocket || !sessionState.connected || keys.length === 0) {
+    return;
+  }
+  activeSocket.readMessages(keys).catch(() => {
+    // Ignorar errores no críticos al enviar confirmación de lectura
+  });
+}
+
 function handleIncomingWAMessages(messages = [], { emitRealtime = false, incrementUnread = false } = {}) {
+  let hasChanges = false;
+
   for (const msg of messages) {
     const chatId = msg?.key?.remoteJid;
     const text = extractTextFromWAMessage(msg);
@@ -76,6 +102,9 @@ function handleIncomingWAMessages(messages = [], { emitRealtime = false, increme
     }
 
     const fromMe = Boolean(msg.key?.fromMe);
+    const chatIsOpen = isChatOpenInAnyClient(chatId);
+    const shouldCountUnread = incrementUnread && !fromMe && !chatIsOpen;
+
     const result = addMessage(
       chatId,
       {
@@ -83,12 +112,22 @@ function handleIncomingWAMessages(messages = [], { emitRealtime = false, increme
         fromMe,
         text,
         timestamp: msg.messageTimestamp,
+        status: fromMe ? mapWAStatusToAck(msg.status) || 'sent' : undefined,
       },
       {
         pushName: msg.pushName,
-        incrementUnread: incrementUnread && !fromMe,
+        incrementUnread: shouldCountUnread,
+        waKey: msg.key,
       }
     );
+
+    if (result.added) {
+      hasChanges = true;
+    }
+
+    if (emitRealtime && !fromMe && chatIsOpen && msg.key) {
+      markMessagesReadSafely([msg.key]);
+    }
 
     if (emitRealtime && result.added) {
       io.emit('message:new', {
@@ -98,9 +137,15 @@ function handleIncomingWAMessages(messages = [], { emitRealtime = false, increme
       });
     }
   }
+
+  if (emitRealtime && hasChanges) {
+    emitChatsUpdate();
+  }
 }
 
 io.on('connection', (socket) => {
+  socket.data.activeChatId = null;
+
   socket.emit('status', {
     connected: sessionState.connected,
     loggedOut: sessionState.loggedOut,
@@ -115,25 +160,35 @@ io.on('connection', (socket) => {
   socket.on('chat:select', (payload) => {
     const chatId = typeof payload === 'string' ? payload : payload?.chatId;
     if (typeof chatId !== 'string' || !chatId.trim()) {
+      socket.data.activeChatId = null;
       return;
     }
 
-    const updatedChat = markChatAsRead(chatId);
+    socket.data.activeChatId = chatId;
+    const { chat, hadUnread, readKeys } = markChatAsRead(chatId);
+
+    if (readKeys.length > 0) {
+      markMessagesReadSafely(readKeys);
+    }
+
     socket.emit('chat:history', {
       chatId,
       messages: getChatMessages(chatId),
     });
 
-    if (updatedChat) {
-      emitChatsInit();
+    if (chat && (hadUnread || readKeys.length > 0)) {
+      emitChatsUpdate();
     }
   });
 
   socket.on('message:send', async (payload, ack) => {
     const chatId = typeof payload?.chatId === 'string' ? payload.chatId.trim() : '';
     const text = typeof payload?.text === 'string' ? payload.text.trim() : '';
+    const clientTempId =
+      typeof payload?.clientTempId === 'string' ? payload.clientTempId : null;
 
     const respond = (response) => {
+      socket.emit('message:ack', response);
       socket.emit('message:sent', response);
       if (typeof ack === 'function') {
         ack(response);
@@ -143,7 +198,9 @@ io.on('connection', (socket) => {
     if (!chatId || !text) {
       respond({
         ok: false,
+        clientTempId,
         chatId,
+        status: 'error',
         error: 'Se requiere chatId y texto no vacío para enviar un mensaje.',
       });
       return;
@@ -152,7 +209,9 @@ io.on('connection', (socket) => {
     if (!activeSocket || !sessionState.connected) {
       respond({
         ok: false,
+        clientTempId,
         chatId,
+        status: 'error',
         error: 'WhatsApp no está conectado actualmente.',
       });
       return;
@@ -165,11 +224,15 @@ io.on('connection', (socket) => {
         fromMe: true,
         text,
         timestamp: sentMsg?.messageTimestamp ?? Date.now(),
+        status: 'sent',
       });
 
       const confirmation = {
         ok: true,
+        clientTempId,
         chatId,
+        messageId: saved.message?.id ?? null,
+        status: 'sent',
         message: saved.message,
         chat: saved.chat,
       };
@@ -182,11 +245,14 @@ io.on('connection', (socket) => {
           chat: saved.chat,
         });
       }
+      emitChatsUpdate();
     } catch (error) {
       console.error('[WhatsApp] Error al enviar mensaje:', error.message);
       respond({
         ok: false,
+        clientTempId,
         chatId,
+        status: 'error',
         error: error.message || 'No se pudo enviar el mensaje.',
       });
     }
@@ -327,7 +393,7 @@ async function startWhatsApp() {
     }
 
     upsertChats(chats);
-    emitChatsInit();
+    emitChatsUpdate();
   });
 
   sock.ev.on('chats.update', (updates = []) => {
@@ -336,7 +402,7 @@ async function startWhatsApp() {
     }
 
     upsertChats(updates);
-    emitChatsInit();
+    emitChatsUpdate();
   });
 
   sock.ev.on('contacts.upsert', (contacts = []) => {
@@ -345,7 +411,7 @@ async function startWhatsApp() {
     }
 
     upsertContacts(contacts);
-    emitChatsInit();
+    emitChatsUpdate();
   });
 
   sock.ev.on('contacts.update', (contacts = []) => {
@@ -354,7 +420,7 @@ async function startWhatsApp() {
     }
 
     upsertContacts(contacts);
-    emitChatsInit();
+    emitChatsUpdate();
   });
 
   sock.ev.on('messages.upsert', ({ messages = [], type }) => {
@@ -366,6 +432,33 @@ async function startWhatsApp() {
       emitRealtime: true,
       incrementUnread: type === 'notify',
     });
+  });
+
+  sock.ev.on('messages.update', (updates = []) => {
+    if (sock !== activeSocket) {
+      return;
+    }
+
+    for (const item of updates) {
+      const chatId = item?.key?.remoteJid;
+      const messageId = item?.key?.id;
+      const ackStatus = mapWAStatusToAck(item?.update?.status);
+
+      if (!chatId || !messageId || !ackStatus) {
+        continue;
+      }
+
+      const updatedMsg = updateMessageStatus(chatId, messageId, ackStatus);
+      if (updatedMsg) {
+        io.emit('message:ack', {
+          ok: ackStatus !== 'error',
+          chatId,
+          messageId,
+          status: ackStatus,
+          message: updatedMsg,
+        });
+      }
+    }
   });
 
   sock.ev.on('connection.update', async (update) => {
