@@ -388,6 +388,19 @@ body {
   text-overflow: ellipsis;
 }
 
+.chat-item.has-unread .chat-item-name {
+  font-weight: 700;
+}
+
+.chat-item.has-unread .chat-item-time {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.chat-item.has-unread .chat-item-preview {
+  color: var(--text-primary);
+}
+
 .chat-unread-badge {
   min-width: 20px;
   height: 20px;
@@ -450,9 +463,74 @@ body {
 }
 
 .chat-header-meta {
+  flex: 1;
   min-width: 0;
   display: flex;
   flex-direction: column;
+}
+
+/* Indicador discreto de estado de conexión en la barra superior */
+.network-status-pill {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.42rem;
+  padding: 0.28rem 0.62rem;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  font-size: 0.75rem;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.network-status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #f5b841;
+  flex-shrink: 0;
+}
+
+.network-status-pill.state-open .network-status-dot {
+  background: var(--accent);
+  box-shadow: 0 0 8px rgba(0, 168, 132, 0.55);
+}
+
+.network-status-pill.state-open .network-status-label {
+  color: var(--text-primary);
+}
+
+.network-status-pill.state-connecting .network-status-dot,
+.network-status-pill.state-reconnecting .network-status-dot {
+  background: #f5b841;
+  animation: pulse-dot 1.4s ease-in-out infinite;
+}
+
+.network-status-pill.state-reconnecting .network-status-label {
+  color: #f5b841;
+}
+
+.network-status-pill.state-logged_out .network-status-dot,
+.network-status-pill.state-offline .network-status-dot {
+  background: var(--danger);
+}
+
+.network-status-pill.state-logged_out .network-status-label,
+.network-status-pill.state-offline .network-status-label {
+  color: var(--danger);
+}
+
+@keyframes pulse-dot {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.85);
+  }
 }
 
 .active-chat-name {
@@ -535,12 +613,47 @@ body {
   white-space: pre-wrap;
 }
 
+.message-meta {
+  margin-top: 0.22rem;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.3rem;
+}
+
 .message-time {
-  display: block;
-  margin-top: 0.2rem;
-  text-align: right;
+  display: inline-block;
   font-size: 0.7rem;
   color: rgba(233, 237, 239, 0.65);
+}
+
+.message-ack {
+  font-size: 0.72rem;
+  line-height: 1;
+  letter-spacing: -0.08em;
+  color: rgba(233, 237, 239, 0.65);
+}
+
+.message-ack.ack-pending {
+  opacity: 0.65;
+}
+
+.message-ack.ack-sent {
+  color: rgba(233, 237, 239, 0.78);
+}
+
+.message-ack.ack-delivered {
+  color: rgba(233, 237, 239, 0.9);
+}
+
+.message-ack.ack-read {
+  color: #53bdeb;
+}
+
+.message-ack.ack-error {
+  letter-spacing: 0;
+  color: var(--danger);
+  font-weight: 700;
 }
 
 /* ===========================
@@ -549,35 +662,41 @@ body {
 .message-form {
   flex-shrink: 0;
   display: flex;
-  align-items: center;
+  align-items: flex-end;
   gap: 0.6rem;
   padding: 0.65rem 0.9rem;
   background: var(--bg-panel);
   border-top: 1px solid var(--border-subtle);
 }
 
-.message-form input {
+.message-form textarea {
   flex: 1;
   min-width: 0;
-  padding: 0.68rem 0.95rem;
+  min-height: 40px;
+  max-height: 120px;
+  padding: 0.6rem 0.9rem;
   border: 1px solid transparent;
   border-radius: 10px;
   background: var(--bg-elevated);
   color: var(--text-primary);
+  font-family: inherit;
   font-size: 0.94rem;
+  line-height: 1.35;
+  resize: none;
+  overflow-y: auto;
   outline: none;
   transition: border-color 0.15s ease;
 }
 
-.message-form input::placeholder {
+.message-form textarea::placeholder {
   color: var(--text-secondary);
 }
 
-.message-form input:focus {
+.message-form textarea:focus {
   border-color: var(--accent);
 }
 
-.message-form input:disabled {
+.message-form textarea:disabled {
   opacity: 0.55;
   cursor: not-allowed;
 }
@@ -698,9 +817,14 @@ body {
     gap: 0.45rem;
   }
 
-  .message-form input {
-    padding: 0.6rem 0.8rem;
+  .message-form textarea {
+    padding: 0.55rem 0.8rem;
     font-size: 0.92rem;
+  }
+
+  .network-status-pill {
+    padding: 0.24rem 0.5rem;
+    font-size: 0.71rem;
   }
 
   .qr-card {

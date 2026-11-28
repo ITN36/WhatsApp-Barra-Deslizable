@@ -109,6 +109,17 @@
               Sin conversación activa
             </span>
           </div>
+
+          <div
+            id="network-status-pill"
+            class="network-status-pill state-connecting"
+            role="status"
+            aria-live="polite"
+            title="Estado de conexión con WhatsApp"
+          >
+            <span class="network-status-dot" aria-hidden="true"></span>
+            <span id="network-status-label" class="network-status-label">Conectando...</span>
+          </div>
         </header>
 
         <section
@@ -123,13 +134,13 @@
         </section>
 
         <form id="message-form" class="message-form" autocomplete="off">
-          <input
+          <textarea
             id="message-input"
-            type="text"
-            placeholder="Escribe un mensaje..."
+            rows="1"
+            placeholder="Escribe un mensaje... (Enter envía, Shift+Enter salto de línea)"
             disabled
             aria-label="Escribe un mensaje"
-          />
+          ></textarea>
           <button
             id="btn-send"
             type="submit"

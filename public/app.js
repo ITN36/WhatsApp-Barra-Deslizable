@@ -15,6 +15,8 @@ const elements = {
   btnToggleSidebar: document.getElementById('btn-toggle-sidebar'),
   activeChatName: document.getElementById('active-chat-name'),
   activeChatSubtitle: document.getElementById('active-chat-subtitle'),
+  networkStatusPill: document.getElementById('network-status-pill'),
+  networkStatusLabel: document.getElementById('network-status-label'),
   messagesContainer: document.getElementById('messages-container'),
   messageForm: document.getElementById('message-form'),
   messageInput: document.getElementById('message-input'),
@@ -23,6 +25,7 @@ const elements = {
 
 const state = {
   connected: false,
+  connectionState: 'connecting',
   chats: [],
   searchQuery: '',
   selectedChatId: null,
@@ -59,6 +62,46 @@ function setQrOverlayVisible(visible) {
 function setComposerEnabled(enabled) {
   elements.messageInput.disabled = !enabled;
   elements.btnSend.disabled = !enabled;
+}
+
+function autoResizeMessageInput() {
+  elements.messageInput.style.height = 'auto';
+  const nextHeight = Math.min(elements.messageInput.scrollHeight, 120);
+  elements.messageInput.style.height = `${Math.max(40, nextHeight)}px`;
+}
+
+function updateNetworkStatusPill(connState, customLabel = null) {
+  const normalized = connState || 'connecting';
+  state.connectionState = normalized;
+
+  const labels = {
+    open: 'Conectado',
+    connecting: 'Conectando...',
+    reconnecting: 'Reconectando...',
+    logged_out: 'Sin sesión',
+    offline: 'Sin conexión',
+  };
+
+  elements.networkStatusPill.className = `network-status-pill state-${normalized}`;
+  elements.networkStatusLabel.textContent =
+    customLabel || labels[normalized] || 'Conectando...';
+}
+
+function getAckDescriptor(status) {
+  switch (status) {
+    case 'pending':
+      return { symbol: '⏳', className: 'ack-pending', title: 'Enviando...' };
+    case 'sent':
+      return { symbol: '✓', className: 'ack-sent', title: 'Enviado' };
+    case 'delivered':
+      return { symbol: '✓✓', className: 'ack-delivered', title: 'Entregado' };
+    case 'read':
+      return { symbol: '✓✓', className: 'ack-read', title: 'Leído' };
+    case 'error':
+      return { symbol: '!', className: 'ack-error', title: 'Error al enviar' };
+    default:
+      return { symbol: '✓', className: 'ack-sent', title: 'Enviado' };
+  }
 }
 
 function getFilteredChats() {
@@ -98,6 +141,9 @@ function renderChatList() {
 
     if (chat.id === state.selectedChatId) {
       item.classList.add('active');
+    }
+    if (chat.unreadCount > 0) {
+      item.classList.add('has-unread');
     }
 
     const avatar = document.createElement('div');
@@ -157,6 +203,9 @@ function renderEmptyMessages(text) {
 function createMessageElement(msg) {
   const row = document.createElement('div');
   row.className = `message-row ${msg.fromMe ? 'from-me' : 'from-them'}`;
+  if (msg.id) {
+    row.dataset.messageId = msg.id;
+  }
 
   const bubble = document.createElement('div');
   bubble.className = 'message-bubble';
@@ -165,17 +214,69 @@ function createMessageElement(msg) {
   textEl.className = 'message-text';
   textEl.textContent = msg.text;
 
+  const metaEl = document.createElement('div');
+  metaEl.className = 'message-meta';
+
   const timeEl = document.createElement('span');
   timeEl.className = 'message-time';
   timeEl.textContent = formatTime(msg.timestamp);
+  metaEl.appendChild(timeEl);
 
-  bubble.append(textEl, timeEl);
+  if (msg.fromMe) {
+    const ack = getAckDescriptor(msg.status || 'sent');
+    const ackEl = document.createElement('span');
+    ackEl.className = `message-ack ${ack.className}`;
+    ackEl.textContent = ack.symbol;
+    ackEl.title = ack.title;
+    metaEl.appendChild(ackEl);
+  }
+
+  bubble.append(textEl, metaEl);
   row.appendChild(bubble);
   return row;
 }
 
-function scrollMessagesToBottom() {
-  elements.messagesContainer.scrollTop = elements.messagesContainer.scrollHeight;
+function updateRenderedMessageAck(targetId, realMessageId, status) {
+  const lookupIds = [targetId, realMessageId].filter(Boolean);
+  let row = null;
+
+  for (const id of lookupIds) {
+    row = elements.messagesContainer.querySelector(
+      `.message-row[data-message-id="${CSS.escape(id)}"]`
+    );
+    if (row) {
+      break;
+    }
+  }
+
+  if (!row) {
+    return;
+  }
+
+  if (realMessageId) {
+    row.dataset.messageId = realMessageId;
+    state.renderedMessageIds.add(realMessageId);
+  }
+
+  const ackEl = row.querySelector('.message-ack');
+  if (ackEl) {
+    const ack = getAckDescriptor(status);
+    ackEl.className = `message-ack ${ack.className}`;
+    ackEl.textContent = ack.symbol;
+    ackEl.title = ack.title;
+  }
+}
+
+function scrollMessagesToBottom(smooth = true) {
+  const container = elements.messagesContainer;
+  if (typeof container.scrollTo === 'function') {
+    container.scrollTo({
+      top: container.scrollHeight,
+      behavior: smooth ? 'smooth' : 'auto',
+    });
+  } else {
+    container.scrollTop = container.scrollHeight;
+  }
 }
 
 function renderMessages(messages = []) {
@@ -194,7 +295,7 @@ function renderMessages(messages = []) {
     elements.messagesContainer.appendChild(createMessageElement(msg));
   }
 
-  scrollMessagesToBottom();
+  scrollMessagesToBottom(true);
 }
 
 function appendMessage(msg) {
@@ -212,7 +313,7 @@ function appendMessage(msg) {
   }
 
   elements.messagesContainer.appendChild(createMessageElement(msg));
-  scrollMessagesToBottom();
+  scrollMessagesToBottom(true);
 }
 
 function clearActiveChat() {
@@ -549,23 +650,56 @@ elements.chatSearch.addEventListener('input', (event) => {
   renderChatList();
 });
 
-elements.messageForm.addEventListener('submit', (event) => {
-  event.preventDefault();
+function submitMessage() {
   const text = elements.messageInput.value.trim();
   if (!state.selectedChatId || !text || !state.connected) {
     return;
   }
 
+  const clientTempId = `tmp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
+  appendMessage({
+    id: clientTempId,
+    fromMe: true,
+    text,
+    timestamp: Date.now(),
+    status: 'pending',
+  });
+
   socket.emit('message:send', {
     chatId: state.selectedChatId,
     text,
+    clientTempId,
   });
 
   elements.messageInput.value = '';
+  autoResizeMessageInput();
   elements.messageInput.focus();
+}
+
+elements.messageInput.addEventListener('input', autoResizeMessageInput);
+
+elements.messageInput.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    submitMessage();
+  }
+});
+
+elements.messageForm.addEventListener('submit', (event) => {
+  event.preventDefault();
+  submitMessage();
 });
 
 elements.btnLogout.addEventListener('click', () => {
+  const confirmed = window.confirm(
+    '¿Cerrar sesión y desvincular este navegador?'
+  );
+  if (!confirmed) {
+    return;
+  }
+
+  updateNetworkStatusPill('logged_out', 'Cerrando sesión...');
   elements.connectionStatus.textContent =
     'Cerrando sesión y generando nuevo código QR...';
   elements.qrImage.hidden = true;
@@ -576,9 +710,23 @@ elements.btnLogout.addEventListener('click', () => {
 });
 
 /* ===========================
-   Eventos de Socket.io (Fase 2)
+   Eventos de Socket.io
    =========================== */
+function syncChatListFromServer(incomingChats) {
+  state.chats = Array.isArray(incomingChats) ? incomingChats : [];
+
+  if (
+    state.selectedChatId &&
+    !state.chats.some((chat) => chat.id === state.selectedChatId)
+  ) {
+    clearActiveChat();
+  }
+
+  renderChatList();
+}
+
 socket.on('connect', () => {
+  updateNetworkStatusPill('connecting', 'Conectando...');
   elements.connectionStatus.textContent =
     'Conectado al servidor local. Esperando estado de WhatsApp...';
 });
@@ -586,14 +734,64 @@ socket.on('connect', () => {
 socket.on('disconnect', () => {
   state.connected = false;
   setComposerEnabled(false);
+  updateNetworkStatusPill('reconnecting', 'Reconectando...');
   elements.connectionStatus.textContent =
     'Se perdió la conexión con el servidor local. Reintentando...';
-  setQrOverlayVisible(true);
+});
+
+socket.on('connection:state', (payload) => {
+  const connState = payload?.state || 'connecting';
+  state.connected = connState === 'open';
+
+  if (connState === 'open') {
+    updateNetworkStatusPill('open', 'Conectado');
+    setQrOverlayVisible(false);
+    elements.qrImage.hidden = true;
+    elements.qrPlaceholder.hidden = false;
+    if (state.selectedChatId) {
+      elements.activeChatSubtitle.textContent = 'Conectado en tiempo real';
+      setComposerEnabled(true);
+    }
+    return;
+  }
+
+  setComposerEnabled(false);
+
+  if (connState === 'reconnecting') {
+    const secs = payload?.delayMs ? Math.round(payload.delayMs / 1000) : null;
+    updateNetworkStatusPill(
+      'reconnecting',
+      secs ? `Reconectando (${secs}s)...` : 'Reconectando...'
+    );
+    if (state.selectedChatId) {
+      elements.activeChatSubtitle.textContent = 'Reconectando con WhatsApp...';
+    }
+    elements.connectionStatus.textContent =
+      'Conexión perdida. Reintentando automáticamente...';
+    return;
+  }
+
+  if (connState === 'logged_out') {
+    updateNetworkStatusPill('logged_out', 'Sin sesión');
+    clearActiveChat();
+    elements.connectionStatus.textContent =
+      payload?.message || 'Sesión cerrada. Se requiere nueva vinculación.';
+    elements.qrImage.hidden = true;
+    elements.qrPlaceholder.hidden = false;
+    elements.qrPlaceholder.textContent = payload?.relinking
+      ? 'Generando nuevo código QR...'
+      : 'Esperando nuevo código QR...';
+    setQrOverlayVisible(true);
+    return;
+  }
+
+  updateNetworkStatusPill('connecting', 'Conectando...');
 });
 
 socket.on('qr', (qrDataUrl) => {
   state.connected = false;
   setComposerEnabled(false);
+  updateNetworkStatusPill('connecting', 'Esperando QR');
   elements.connectionStatus.textContent =
     'Escanea el código QR para vincular tu sesión.';
   elements.qrImage.src = qrDataUrl;
@@ -607,6 +805,7 @@ socket.on('status', (payload) => {
   state.connected = isConnected;
 
   if (isConnected) {
+    updateNetworkStatusPill('open', 'Conectado');
     setQrOverlayVisible(false);
     elements.qrImage.hidden = true;
     elements.qrPlaceholder.hidden = false;
@@ -619,10 +818,13 @@ socket.on('status', (payload) => {
 
   setComposerEnabled(false);
   if (state.selectedChatId) {
-    elements.activeChatSubtitle.textContent = 'WhatsApp desconectado';
+    elements.activeChatSubtitle.textContent = payload?.reconnecting
+      ? 'Reconectando con WhatsApp...'
+      : 'WhatsApp desconectado';
   }
 
   if (payload?.relinking) {
+    updateNetworkStatusPill('logged_out', 'Sin sesión');
     elements.connectionStatus.textContent =
       payload.message || 'Cerrando sesión y generando nuevo código QR...';
     elements.qrImage.hidden = true;
@@ -630,30 +832,20 @@ socket.on('status', (payload) => {
     elements.qrPlaceholder.textContent = 'Generando nuevo código QR...';
     setQrOverlayVisible(true);
   } else if (payload?.loggedOut) {
+    updateNetworkStatusPill('logged_out', 'Sin sesión');
     elements.connectionStatus.textContent =
       payload.message || 'Sesión cerrada. Se requiere nueva vinculación.';
     elements.qrImage.hidden = true;
     elements.qrPlaceholder.hidden = false;
     elements.qrPlaceholder.textContent = 'Esperando nuevo código QR...';
     setQrOverlayVisible(true);
-  } else {
-    elements.connectionStatus.textContent =
-      'Desconectado de WhatsApp. Reconectando...';
+  } else if (payload?.reconnecting) {
+    updateNetworkStatusPill('reconnecting', 'Reconectando...');
   }
 });
 
-socket.on('chats:init', (incomingChats) => {
-  state.chats = Array.isArray(incomingChats) ? incomingChats : [];
-
-  if (
-    state.selectedChatId &&
-    !state.chats.some((chat) => chat.id === state.selectedChatId)
-  ) {
-    clearActiveChat();
-  }
-
-  renderChatList();
-});
+socket.on('chats:init', syncChatListFromServer);
+socket.on('chats:update', syncChatListFromServer);
 
 socket.on('chat:history', ({ chatId, messages }) => {
   if (chatId !== state.selectedChatId) {
@@ -676,6 +868,28 @@ socket.on('message:new', ({ chatId, message, chat }) => {
 
   if (chatId === state.selectedChatId && message) {
     appendMessage(message);
+  }
+});
+
+socket.on('message:ack', (result) => {
+  if (!result) {
+    return;
+  }
+
+  if (result.chatId === state.selectedChatId) {
+    updateRenderedMessageAck(
+      result.clientTempId,
+      result.messageId || result.message?.id,
+      result.ok === false ? 'error' : result.status || 'sent'
+    );
+  }
+
+  if (result.ok === false) {
+    elements.activeChatSubtitle.textContent = `Error al enviar: ${
+      result.error || 'desconocido'
+    }`;
+  } else if (state.selectedChatId === result.chatId) {
+    elements.activeChatSubtitle.textContent = 'Conectado en tiempo real';
   }
 });
 
