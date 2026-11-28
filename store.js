@@ -140,14 +140,26 @@ function fallbackNameFromJid(chatId) {
   return chatId.split('@')[0] || chatId;
 }
 
+function isFallbackName(chatId, name) {
+  if (!name) {
+    return true;
+  }
+  const fallback = fallbackNameFromJid(chatId);
+  return name === fallback || name === chatId;
+}
+
 function resolveChatName(chatId, preferredName, existingName) {
   const contactName = contactsMap.get(chatId);
-  return (
-    preferredName ||
-    existingName ||
-    contactName ||
-    fallbackNameFromJid(chatId)
-  );
+  if (preferredName && !isFallbackName(chatId, preferredName)) {
+    return preferredName;
+  }
+  if (contactName && !isFallbackName(chatId, contactName)) {
+    return contactName;
+  }
+  if (existingName && !isFallbackName(chatId, existingName)) {
+    return existingName;
+  }
+  return preferredName || contactName || existingName || fallbackNameFromJid(chatId);
 }
 
 function sanitizeWAKey(rawKey) {
@@ -174,30 +186,85 @@ function formatMessagePreview(message) {
 }
 
 /**
- * Registra o actualiza nombres de contactos para enriquecer los chats.
+ * Registra o actualiza nombres de contactos (soportando JID estándar y LID de Baileys v7).
  */
 export function upsertContacts(contacts = []) {
   for (const contact of contacts) {
-    const id = contact?.id;
-    if (!isSupportedChatId(id)) {
-      continue;
-    }
-
-    const displayName = contact.name || contact.notify || contact.verifiedName;
+    const displayName =
+      contact?.name || contact?.notify || contact?.verifiedName || contact?.subject;
     if (!displayName) {
       continue;
     }
 
-    contactsMap.set(id, displayName);
+    const candidateIds = [
+      contact?.id,
+      contact?.lid,
+      contact?.phoneNumber,
+    ].filter((cid) => isSupportedChatId(cid));
 
-    const existingChat = chatsMap.get(id);
-    if (
-      existingChat &&
-      (!existingChat.name || existingChat.name === fallbackNameFromJid(id))
-    ) {
-      existingChat.name = displayName;
+    for (const id of candidateIds) {
+      contactsMap.set(id, displayName);
+
+      const existingChat = chatsMap.get(id);
+      if (existingChat && isFallbackName(id, existingChat.name)) {
+        existingChat.name = displayName;
+      }
     }
   }
+}
+
+/**
+ * Extrae el JID más legible/consistente de un mensaje de Baileys.
+ */
+export function resolveMessageChatId(waMessage) {
+  const key = waMessage?.key;
+  if (!key) {
+    return null;
+  }
+  const candidate = key.remoteJid;
+  return isSupportedChatId(candidate) ? candidate : null;
+}
+
+/**
+ * Agrupa y ordena cronológicamente un lote histórico de mensajes, conservando los últimos 50 por chat.
+ */
+export function selectRecentHistoryMessages(messages = [], limitPerChat = MAX_MESSAGES_PER_CHAT) {
+  const grouped = new Map();
+
+  for (const msg of messages) {
+    const chatId = resolveMessageChatId(msg);
+    if (!chatId || !msg?.message) {
+      continue;
+    }
+
+    let bucket = grouped.get(chatId);
+    if (!bucket) {
+      bucket = [];
+      grouped.set(chatId, bucket);
+    }
+    bucket.push(msg);
+  }
+
+  const ordered = [];
+  for (const bucket of grouped.values()) {
+    bucket.sort(
+      (a, b) =>
+        normalizeTimestamp(a.messageTimestamp) -
+        normalizeTimestamp(b.messageTimestamp)
+    );
+    const recentSlice =
+      bucket.length > limitPerChat
+        ? bucket.slice(bucket.length - limitPerChat)
+        : bucket;
+    ordered.push(...recentSlice);
+  }
+
+  ordered.sort(
+    (a, b) =>
+      normalizeTimestamp(a.messageTimestamp) -
+      normalizeTimestamp(b.messageTimestamp)
+  );
+  return ordered;
 }
 
 /**

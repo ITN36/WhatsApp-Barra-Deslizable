@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Server } from 'socket.io';
 import makeWASocket, {
+  Browsers,
   DisconnectReason,
   downloadMediaMessage,
   fetchLatestBaileysVersion,
@@ -23,6 +24,7 @@ import {
   getInitialState,
   mapWAStatusToAck,
   markChatAsRead,
+  selectRecentHistoryMessages,
   updateMessageStatus,
   upsertChats,
   upsertContacts,
@@ -44,6 +46,7 @@ const PUBLIC_DIR = path.join(__dirname, 'public');
 const BASE_RECONNECT_DELAY_MS = 3000;
 const MAX_RECONNECT_DELAY_MS = 30000;
 const MAX_IMAGE_BYTES = 12 * 1024 * 1024;
+const MAX_HISTORY_IMAGE_DOWNLOADS = 25;
 const baileysLogger = pino({ level: 'silent' });
 
 // Soporta tanto export default ESM (Baileys v7+) como interop CJS (Baileys v6)
@@ -187,11 +190,29 @@ function parseIncomingImagePayload(base64Data, fallbackMime = 'image/jpeg') {
   };
 }
 
+function emitOpenChatHistories() {
+  for (const connectedSocket of io.sockets.sockets.values()) {
+    const openChatId = connectedSocket.data?.activeChatId;
+    if (openChatId) {
+      connectedSocket.emit('chat:history', {
+        chatId: openChatId,
+        messages: getChatMessages(openChatId),
+      });
+    }
+  }
+}
+
 async function handleIncomingWAMessages(
   messages = [],
-  { emitRealtime = false, incrementUnread = false, downloadImages = true } = {}
+  {
+    emitRealtime = false,
+    incrementUnread = false,
+    downloadImages = true,
+    maxImageDownloads = Number.POSITIVE_INFINITY,
+  } = {}
 ) {
   let hasChanges = false;
+  let downloadedImagesCount = 0;
 
   for (const msg of messages) {
     const chatId = msg?.key?.remoteJid;
@@ -212,7 +233,8 @@ async function handleIncomingWAMessages(
     const imageInfo = extractImageFromWAMessage(msg);
 
     if (imageInfo) {
-      if (downloadImages) {
+      let storedAsImage = false;
+      if (downloadImages && downloadedImagesCount < maxImageDownloads) {
         try {
           const buffer = await downloadMediaMessage(
             msg,
@@ -225,6 +247,7 @@ async function handleIncomingWAMessages(
           );
 
           if (Buffer.isBuffer(buffer) && buffer.length > 0 && buffer.length <= MAX_IMAGE_BYTES) {
+            downloadedImagesCount += 1;
             const mediaUrl = `data:${imageInfo.mimetype};base64,${buffer.toString('base64')}`;
             result = addMessage(
               chatId,
@@ -240,10 +263,32 @@ async function handleIncomingWAMessages(
               },
               baseOptions
             );
+            storedAsImage = true;
           }
         } catch (error) {
-          console.error('[WhatsApp] Error al descargar imagen entrante:', error.message);
+          if (emitRealtime) {
+            console.error('[WhatsApp] Error al descargar imagen entrante:', error.message);
+          }
         }
+      }
+
+      // En historial antiguo si no se pudo descargar la imagen, preserva caption/referencia
+      if (!storedAsImage) {
+        const fallbackLabel = imageInfo.caption
+          ? `📷 ${imageInfo.caption}`
+          : '📷 Imagen';
+        result = addMessage(
+          chatId,
+          {
+            id: msg.key?.id,
+            fromMe,
+            type: 'text',
+            text: fallbackLabel,
+            timestamp: msg.messageTimestamp,
+            status: fromMe ? mapWAStatusToAck(msg.status) || 'sent' : undefined,
+          },
+          baseOptions
+        );
       }
     } else {
       const text = extractTextFromWAMessage(msg);
@@ -654,6 +699,9 @@ async function startWhatsApp() {
   const sock = createWASocket({
     ...(version ? { version } : {}),
     auth: state,
+    browser: Browsers.windows('Desktop'),
+    syncFullHistory: true,
+    shouldSyncHistoryMessage: () => true,
     logger: baileysLogger,
   });
 
@@ -661,20 +709,49 @@ async function startWhatsApp() {
 
   sock.ev.on('creds.update', saveCreds);
 
-  sock.ev.on('messaging-history.set', async ({ chats = [], contacts = [], messages = [] }) => {
-    if (sock !== activeSocket) {
-      return;
-    }
+  sock.ev.on(
+    'messaging-history.set',
+    async ({ chats = [], contacts = [], messages = [], isLatest }) => {
+      if (sock !== activeSocket) {
+        return;
+      }
 
-    upsertContacts(contacts);
-    upsertChats(chats);
-    await handleIncomingWAMessages(messages, {
-      emitRealtime: false,
-      incrementUnread: false,
-      downloadImages: false,
-    });
-    emitChatsInit();
-  });
+      upsertContacts(contacts);
+      upsertChats(chats);
+
+      // Extrae también mensajes embebidos dentro de cada objeto chat si vienen en el lote
+      const embeddedMessages = [];
+      for (const chat of chats) {
+        if (Array.isArray(chat?.messages)) {
+          for (const entry of chat.messages) {
+            if (entry?.message) {
+              embeddedMessages.push(entry.message);
+            }
+          }
+        }
+      }
+
+      const recentBatch = selectRecentHistoryMessages([
+        ...embeddedMessages,
+        ...messages,
+      ]);
+
+      await handleIncomingWAMessages(recentBatch, {
+        emitRealtime: false,
+        incrementUnread: false,
+        downloadImages: true,
+        maxImageDownloads: MAX_HISTORY_IMAGE_DOWNLOADS,
+      });
+
+      console.log(
+        `[WhatsApp] Historial sincronizado (${chats.length} chats, ${recentBatch.length} mensajes recientes${
+          isLatest ? ', lote final' : ''
+        }).`
+      );
+      emitChatsInit();
+      emitOpenChatHistories();
+    }
+  );
 
   sock.ev.on('chats.upsert', (chats = []) => {
     if (sock !== activeSocket) {
@@ -787,6 +864,27 @@ async function startWhatsApp() {
       emitConnectionState('open');
       io.emit('status', { connected: true });
       emitChatsInit();
+
+      // Sincroniza nombres reales de grupos participantes al abrir sesión
+      sock
+        .groupFetchAllParticipating()
+        .then((groups) => {
+          if (sock !== activeSocket || !groups) {
+            return;
+          }
+          const groupEntries = Object.values(groups).map((group) => ({
+            id: group.id,
+            name: group.subject,
+          }));
+          if (groupEntries.length > 0) {
+            upsertContacts(groupEntries);
+            upsertChats(groupEntries);
+            emitChatsInit();
+          }
+        })
+        .catch(() => {
+          // Ignorar si no hay grupos o falla la consulta inicial
+        });
     }
 
     if (connection === 'close') {
