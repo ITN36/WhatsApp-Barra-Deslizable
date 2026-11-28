@@ -899,6 +899,49 @@ export function getChats() {
     });
 }
 
+function normalizeSearchText(value) {
+  return String(value || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+}
+
+/**
+ * Busca sobre TODOS los chats en memoria (por nombre, JID o último mensaje),
+ * devolviendo hasta `limit` (20 por defecto) ordenados por actividad reciente.
+ */
+export function searchChats(query = '', limit = 20) {
+  const safeLimit = Math.max(1, Math.min(50, Number.parseInt(limit, 10) || 20));
+  const normalizedQuery = normalizeSearchText(query).trim();
+  const allChats = getChats();
+
+  if (!normalizedQuery) {
+    const initial = allChats.slice(0, CHATS_PAGE_SIZE);
+    return {
+      query: '',
+      chats: initial,
+      totalMatches: allChats.length,
+    };
+  }
+
+  const matches = allChats.filter((chat) => {
+    const name = normalizeSearchText(chat.name);
+    const id = normalizeSearchText(chat.id);
+    const preview = normalizeSearchText(chat.lastMessage);
+    return (
+      name.includes(normalizedQuery) ||
+      id.includes(normalizedQuery) ||
+      preview.includes(normalizedQuery)
+    );
+  });
+
+  return {
+    query: String(query).trim(),
+    chats: matches.slice(0, safeLimit),
+    totalMatches: matches.length,
+  };
+}
+
 /**
  * Devuelve una página de chats ordenados por actividad reciente (10 en 10 por defecto).
  */

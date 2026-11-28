@@ -34,6 +34,7 @@ import {
   registerJidAlias,
   sanitizeMessageForClient,
   saveRawMessage,
+  searchChats,
   selectRecentHistoryMessages,
   updateMessageStatus,
   upsertChats,
@@ -948,6 +949,22 @@ io.on('connection', (socket) => {
     socket.emit('chats:more', page);
     if (typeof ack === 'function') {
       ack(page);
+    }
+  });
+
+  socket.on('chats:search', (payload, ack) => {
+    const query =
+      typeof payload === 'string'
+        ? payload
+        : typeof payload?.query === 'string'
+          ? payload.query
+          : '';
+    const limit = Math.min(20, Number.parseInt(payload?.limit, 10) || 20);
+    const result = searchChats(query, limit);
+
+    socket.emit('chats:search-results', result);
+    if (typeof ack === 'function') {
+      ack(result);
     }
   });
 

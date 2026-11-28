@@ -1394,14 +1394,11 @@ elements.chatSearch.addEventListener('input', (event) => {
     return;
   }
 
+  // Muestra coincidencias locales inmediatas y consulta la lista completa en backend (debounce 250ms)
   renderChatList();
-
-  // Si hay más chats paginados en RAM, consulta al servidor para buscar en toda la lista
-  if (state.hasMoreChats) {
-    state.searchTimer = setTimeout(() => {
-      socket.emit('chats:load-more', { offset: 0, limit: 30, query: trimmed });
-    }, 180);
-  }
+  state.searchTimer = setTimeout(() => {
+    socket.emit('chats:search', { query: trimmed });
+  }, 250);
 });
 
 function submitMessage() {
@@ -1894,6 +1891,15 @@ socket.on('status', (payload) => {
 socket.on('chats:init', handleChatsInit);
 socket.on('chats:update', handleChatsUpdate);
 socket.on('chats:more', handleChatsMore);
+socket.on('chats:search-results', (payload) => {
+  const incomingQuery =
+    typeof payload?.query === 'string' ? payload.query.trim() : '';
+  if (incomingQuery !== state.searchQuery.trim()) {
+    return;
+  }
+  state.searchResults = Array.isArray(payload?.chats) ? payload.chats : [];
+  renderChatList();
+});
 
 socket.on('chat:history', ({ chatId, messages, hasMore, isLiveRefresh }) => {
   if (chatId !== state.selectedChatId) {
