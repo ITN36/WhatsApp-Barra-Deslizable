@@ -291,7 +291,6 @@ io.on('connection', (socket) => {
     }
 
     isLoggingOut = true;
-    console.log('[WhatsApp] Cierre de sesión solicitado desde el cliente...');
 
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
@@ -306,11 +305,8 @@ io.on('connection', (socket) => {
       if (previousSocket) {
         try {
           await previousSocket.logout();
-        } catch (error) {
-          console.warn(
-            '[WhatsApp] Aviso al invocar sock.logout():',
-            error.message
-          );
+        } catch {
+          // El socket ya puede encontrarse cerrado al solicitar logout
         }
         try {
           previousSocket.ws?.close();
@@ -389,7 +385,6 @@ function scheduleReconnect(reasonCode = null) {
 function clearAuthState() {
   try {
     rmSync(AUTH_DIR, { recursive: true, force: true });
-    console.log('[WhatsApp] Carpeta de credenciales auth_info_baileys/ eliminada.');
   } catch (error) {
     console.error('[WhatsApp] No se pudo eliminar auth_info_baileys/:', error.message);
   }
@@ -406,11 +401,8 @@ async function startWhatsApp() {
   try {
     const latest = await fetchLatestBaileysVersion();
     version = latest.version;
-  } catch (error) {
-    console.warn(
-      '[WhatsApp] No se pudo obtener la versión más reciente de WA Web; usando versión por defecto.',
-      error.message
-    );
+  } catch {
+    // Usar la versión por defecto integrada en Baileys si falla la consulta remota
   }
 
   const sock = createWASocket({
