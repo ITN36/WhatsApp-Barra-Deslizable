@@ -27,6 +27,7 @@ const state = {
   searchQuery: '',
   selectedChatId: null,
   renderedMessageIds: new Set(),
+  isCompactViewport: window.innerWidth <= 650,
 };
 
 function formatTime(timestamp) {
@@ -233,11 +234,18 @@ function selectChat(chat) {
   setComposerEnabled(state.connected);
   renderChatList();
   socket.emit('chat:select', chat.id);
+
+  // En pantalla dividida (<= 650px), oculta la barra lateral al abrir un chat
+  if (isCompactViewport()) {
+    setSidebarCollapsed(true, { persist: false });
+  }
 }
 
 const SWIPE_THRESHOLD_PX = 60;
 const LEFT_EDGE_ZONE_PX = 45;
 const DRAG_LOCK_THRESHOLD_PX = 10;
+const COMPACT_BREAKPOINT_PX = 650;
+const SIDEBAR_STORAGE_KEY = 'whatsapp_local_sidebar_state';
 
 const gesture = {
   active: false,
@@ -252,19 +260,51 @@ const gesture = {
   suppressNextClick: false,
 };
 
+function isCompactViewport() {
+  return state.isCompactViewport || window.innerWidth <= COMPACT_BREAKPOINT_PX;
+}
+
+function saveSidebarPreference(collapsed) {
+  try {
+    sessionStorage.setItem(
+      SIDEBAR_STORAGE_KEY,
+      collapsed ? 'collapsed' : 'expanded'
+    );
+  } catch {
+    // Ignorar si sessionStorage no está disponible
+  }
+}
+
+function loadSidebarPreference() {
+  try {
+    const saved = sessionStorage.getItem(SIDEBAR_STORAGE_KEY);
+    if (saved === 'collapsed' || saved === 'expanded') {
+      return saved;
+    }
+  } catch {
+    // Ignorar si sessionStorage no está disponible
+  }
+  return null;
+}
+
 function isSidebarCollapsed() {
   return elements.appContainer.classList.contains('sidebar-collapsed');
 }
 
-function setSidebarCollapsed(collapsed) {
-  elements.appContainer.classList.toggle('sidebar-collapsed', Boolean(collapsed));
+function setSidebarCollapsed(collapsed, { persist = false } = {}) {
+  const nextCollapsed = Boolean(collapsed);
+  elements.appContainer.classList.toggle('sidebar-collapsed', nextCollapsed);
   elements.appContainer.classList.remove('edge-hover');
   elements.appContainer.style.removeProperty('--sidebar-drag-x');
-  elements.btnToggleSidebar.setAttribute('aria-expanded', String(!collapsed));
+  elements.btnToggleSidebar.setAttribute('aria-expanded', String(!nextCollapsed));
+
+  if (persist) {
+    saveSidebarPreference(nextCollapsed);
+  }
 }
 
 function toggleSidebar() {
-  setSidebarCollapsed(!isSidebarCollapsed());
+  setSidebarCollapsed(!isSidebarCollapsed(), { persist: true });
 }
 
 function hasActiveTextSelection() {
@@ -427,9 +467,57 @@ function handlePointerEnd(event) {
   }, 0);
 
   if (!wasCollapsed && lastDeltaX < -SWIPE_THRESHOLD_PX) {
-    setSidebarCollapsed(true);
+    setSidebarCollapsed(true, { persist: true });
   } else if (wasCollapsed && lastDeltaX > SWIPE_THRESHOLD_PX) {
-    setSidebarCollapsed(false);
+    setSidebarCollapsed(false, { persist: true });
+  }
+}
+
+function handleGlobalKeydown(event) {
+  if (!elements.qrOverlay.classList.contains('hidden')) {
+    return;
+  }
+
+  const isToggleShortcut =
+    (event.ctrlKey || event.metaKey) &&
+    !event.altKey &&
+    event.key.toLowerCase() === 'b';
+
+  if (isToggleShortcut) {
+    event.preventDefault();
+    toggleSidebar();
+    return;
+  }
+
+  if (event.key === 'Escape' && isCompactViewport() && !isSidebarCollapsed()) {
+    event.preventDefault();
+    setSidebarCollapsed(true, { persist: true });
+  }
+}
+
+function initResponsiveSidebarBehavior() {
+  const savedPreference = loadSidebarPreference();
+  if (savedPreference === 'collapsed') {
+    setSidebarCollapsed(true, { persist: false });
+  } else if (savedPreference === 'expanded') {
+    setSidebarCollapsed(false, { persist: false });
+  }
+
+  const syncViewportState = (width) => {
+    state.isCompactViewport = width <= COMPACT_BREAKPOINT_PX;
+  };
+
+  if (typeof ResizeObserver === 'function') {
+    const observer = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        syncViewportState(entry.contentRect.width);
+      }
+    });
+    observer.observe(document.documentElement);
+  } else {
+    window.addEventListener('resize', () => {
+      syncViewportState(window.innerWidth);
+    });
   }
 }
 
@@ -437,6 +525,8 @@ function handlePointerEnd(event) {
    Eventos de Interfaz (DOM)
    =========================== */
 elements.btnToggleSidebar.addEventListener('click', toggleSidebar);
+document.addEventListener('keydown', handleGlobalKeydown);
+initResponsiveSidebarBehavior();
 
 elements.appContainer.addEventListener('pointerdown', handlePointerDown);
 window.addEventListener('pointermove', handlePointerMove, { passive: true });
