@@ -11,6 +11,17 @@ import makeWASocket, {
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import QRCode from 'qrcode';
+import {
+  addMessage,
+  clearStore,
+  extractTextFromWAMessage,
+  getChatMessages,
+  getChats,
+  getInitialState,
+  markChatAsRead,
+  upsertChats,
+  upsertContacts,
+} from './store.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -40,14 +51,54 @@ const sessionState = {
 let activeSocket = null;
 let reconnectTimer = null;
 let isShuttingDown = false;
+let isLoggingOut = false;
 
 app.get('/health', (_req, res) => {
   res.json({
     ok: true,
     connected: sessionState.connected,
     loggedOut: sessionState.loggedOut,
+    chatsCount: getChats().length,
   });
 });
+
+function emitChatsInit(target = io) {
+  target.emit('chats:init', getInitialState().chats);
+}
+
+function handleIncomingWAMessages(messages = [], { emitRealtime = false, incrementUnread = false } = {}) {
+  for (const msg of messages) {
+    const chatId = msg?.key?.remoteJid;
+    const text = extractTextFromWAMessage(msg);
+
+    if (!chatId || !text) {
+      continue;
+    }
+
+    const fromMe = Boolean(msg.key?.fromMe);
+    const result = addMessage(
+      chatId,
+      {
+        id: msg.key?.id,
+        fromMe,
+        text,
+        timestamp: msg.messageTimestamp,
+      },
+      {
+        pushName: msg.pushName,
+        incrementUnread: incrementUnread && !fromMe,
+      }
+    );
+
+    if (emitRealtime && result.added) {
+      io.emit('message:new', {
+        chatId,
+        message: result.message,
+        chat: result.chat,
+      });
+    }
+  }
+}
 
 io.on('connection', (socket) => {
   socket.emit('status', {
@@ -58,10 +109,156 @@ io.on('connection', (socket) => {
   if (!sessionState.connected && sessionState.qrDataUrl) {
     socket.emit('qr', sessionState.qrDataUrl);
   }
+
+  emitChatsInit(socket);
+
+  socket.on('chat:select', (payload) => {
+    const chatId = typeof payload === 'string' ? payload : payload?.chatId;
+    if (typeof chatId !== 'string' || !chatId.trim()) {
+      return;
+    }
+
+    const updatedChat = markChatAsRead(chatId);
+    socket.emit('chat:history', {
+      chatId,
+      messages: getChatMessages(chatId),
+    });
+
+    if (updatedChat) {
+      emitChatsInit();
+    }
+  });
+
+  socket.on('message:send', async (payload, ack) => {
+    const chatId = typeof payload?.chatId === 'string' ? payload.chatId.trim() : '';
+    const text = typeof payload?.text === 'string' ? payload.text.trim() : '';
+
+    const respond = (response) => {
+      socket.emit('message:sent', response);
+      if (typeof ack === 'function') {
+        ack(response);
+      }
+    };
+
+    if (!chatId || !text) {
+      respond({
+        ok: false,
+        chatId,
+        error: 'Se requiere chatId y texto no vacío para enviar un mensaje.',
+      });
+      return;
+    }
+
+    if (!activeSocket || !sessionState.connected) {
+      respond({
+        ok: false,
+        chatId,
+        error: 'WhatsApp no está conectado actualmente.',
+      });
+      return;
+    }
+
+    try {
+      const sentMsg = await activeSocket.sendMessage(chatId, { text });
+      const saved = addMessage(chatId, {
+        id: sentMsg?.key?.id,
+        fromMe: true,
+        text,
+        timestamp: sentMsg?.messageTimestamp ?? Date.now(),
+      });
+
+      const confirmation = {
+        ok: true,
+        chatId,
+        message: saved.message,
+        chat: saved.chat,
+      };
+      respond(confirmation);
+
+      if (saved.added) {
+        io.emit('message:new', {
+          chatId,
+          message: saved.message,
+          chat: saved.chat,
+        });
+      }
+    } catch (error) {
+      console.error('[WhatsApp] Error al enviar mensaje:', error.message);
+      respond({
+        ok: false,
+        chatId,
+        error: error.message || 'No se pudo enviar el mensaje.',
+      });
+    }
+  });
+
+  socket.on('session:logout', async (ack) => {
+    if (isLoggingOut || isShuttingDown) {
+      if (typeof ack === 'function') {
+        ack({ ok: false, error: 'Cierre de sesión ya en progreso.' });
+      }
+      return;
+    }
+
+    isLoggingOut = true;
+    console.log('[WhatsApp] Cierre de sesión solicitado desde el cliente...');
+
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+
+    const previousSocket = activeSocket;
+    activeSocket = null;
+
+    try {
+      if (previousSocket) {
+        try {
+          await previousSocket.logout();
+        } catch (error) {
+          console.warn(
+            '[WhatsApp] Aviso al invocar sock.logout():',
+            error.message
+          );
+        }
+        try {
+          previousSocket.ws?.close();
+        } catch {
+          // Ignorar errores al cerrar WebSocket residual
+        }
+      }
+
+      clearStore();
+      await clearAuthState();
+
+      sessionState.connected = false;
+      sessionState.loggedOut = false;
+      sessionState.qrDataUrl = null;
+
+      emitChatsInit();
+      io.emit('status', {
+        connected: false,
+        loggedOut: true,
+        relinking: true,
+        message: 'Sesión cerrada. Generando un nuevo código QR...',
+      });
+
+      if (typeof ack === 'function') {
+        ack({ ok: true });
+      }
+    } finally {
+      isLoggingOut = false;
+    }
+
+    startWhatsApp().catch((error) => {
+      console.error('[WhatsApp] Error al reiniciar flujo de QR:', error.message);
+      scheduleReconnect();
+    });
+  });
 });
 
 function scheduleReconnect() {
-  if (isShuttingDown || reconnectTimer) {
+  if (isShuttingDown || isLoggingOut || reconnectTimer) {
     return;
   }
 
@@ -110,7 +307,72 @@ async function startWhatsApp() {
 
   sock.ev.on('creds.update', saveCreds);
 
+  sock.ev.on('messaging-history.set', ({ chats = [], contacts = [], messages = [] }) => {
+    if (sock !== activeSocket) {
+      return;
+    }
+
+    upsertContacts(contacts);
+    upsertChats(chats);
+    handleIncomingWAMessages(messages, {
+      emitRealtime: false,
+      incrementUnread: false,
+    });
+    emitChatsInit();
+  });
+
+  sock.ev.on('chats.upsert', (chats = []) => {
+    if (sock !== activeSocket) {
+      return;
+    }
+
+    upsertChats(chats);
+    emitChatsInit();
+  });
+
+  sock.ev.on('chats.update', (updates = []) => {
+    if (sock !== activeSocket) {
+      return;
+    }
+
+    upsertChats(updates);
+    emitChatsInit();
+  });
+
+  sock.ev.on('contacts.upsert', (contacts = []) => {
+    if (sock !== activeSocket) {
+      return;
+    }
+
+    upsertContacts(contacts);
+    emitChatsInit();
+  });
+
+  sock.ev.on('contacts.update', (contacts = []) => {
+    if (sock !== activeSocket) {
+      return;
+    }
+
+    upsertContacts(contacts);
+    emitChatsInit();
+  });
+
+  sock.ev.on('messages.upsert', ({ messages = [], type }) => {
+    if (sock !== activeSocket) {
+      return;
+    }
+
+    handleIncomingWAMessages(messages, {
+      emitRealtime: true,
+      incrementUnread: type === 'notify',
+    });
+  });
+
   sock.ev.on('connection.update', async (update) => {
+    if (sock !== activeSocket) {
+      return;
+    }
+
     const { connection, lastDisconnect, qr } = update;
 
     if (qr) {
@@ -139,6 +401,7 @@ async function startWhatsApp() {
       sessionState.qrDataUrl = null;
       console.log('[WhatsApp] Conexión abierta y autenticada correctamente.');
       io.emit('status', { connected: true });
+      emitChatsInit();
     }
 
     if (connection === 'close') {
@@ -149,10 +412,12 @@ async function startWhatsApp() {
       if (isLoggedOut) {
         sessionState.loggedOut = true;
         sessionState.qrDataUrl = null;
+        clearStore();
         console.warn(
           '[WhatsApp] Sesión cerrada (loggedOut). Se requiere una nueva vinculación.'
         );
         await clearAuthState();
+        emitChatsInit();
         io.emit('status', {
           connected: false,
           loggedOut: true,
