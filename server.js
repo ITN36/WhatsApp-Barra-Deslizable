@@ -502,6 +502,133 @@ function parseIncomingImagePayload(base64Data, fallbackMime = 'image/jpeg') {
   };
 }
 
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function collectStreamToBuffer(stream, maxBytes = MAX_IMAGE_BYTES) {
+  return new Promise((resolve, reject) => {
+    if (!stream || typeof stream.on !== 'function') {
+      reject(new Error('Stream de descarga multimedia inválido'));
+      return;
+    }
+
+    const chunks = [];
+    let totalBytes = 0;
+    let settled = false;
+
+    const cleanup = () => {
+      stream.removeListener('data', onData);
+      stream.removeListener('end', onEnd);
+      stream.removeListener('error', onError);
+      stream.removeListener('close', onClose);
+    };
+
+    const fail = (err) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      try {
+        stream.destroy?.();
+      } catch {
+        // Ignorar errores al destruir el stream
+      }
+      reject(err instanceof Error ? err : new Error(String(err)));
+    };
+
+    const onError = (err) => fail(err);
+
+    const onData = (chunk) => {
+      if (settled) {
+        return;
+      }
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      totalBytes += buf.length;
+      if (totalBytes > maxBytes) {
+        fail(new Error(`El archivo excede el límite permitido (${maxBytes}B)`));
+        return;
+      }
+      chunks.push(buf);
+    };
+
+    const onEnd = () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      resolve(Buffer.concat(chunks, totalBytes));
+    };
+
+    const onClose = () => {
+      if (!settled) {
+        fail(new Error('Stream cerrado prematuramente durante la descarga'));
+      }
+    };
+
+    // Adjunta el listener de error inmediatamente para impedir Unhandled 'error' event
+    stream.on('error', onError);
+    stream.on('data', onData);
+    stream.on('end', onEnd);
+    stream.on('close', onClose);
+  });
+}
+
+/**
+ * Descarga multimedia vía stream con manejo explícito de eventos 'error' y reintento automático (1.5s).
+ */
+async function safeDownloadMedia(rawMsg, retries = 1) {
+  const unwrappedMsg = unwrapMessage(rawMsg);
+  const msgId = unwrappedMsg?.key?.id || rawMsg?.key?.id || 'sin-id';
+
+  if (!unwrappedMsg?.message) {
+    console.error(`[MEDIA FAIL] id=${msgId} motivo=Mensaje vacío tras unwrapMessage`);
+    return null;
+  }
+
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    const reuploadRequest = activeSocket
+      ? (message) => activeSocket.updateMediaMessage(message)
+      : undefined;
+
+    try {
+      const stream = await downloadMediaMessage(
+        unwrappedMsg,
+        'stream',
+        {},
+        {
+          logger: baileysLogger,
+          reuploadRequest,
+        }
+      );
+
+      const buffer = await collectStreamToBuffer(stream, MAX_IMAGE_BYTES);
+      if (Buffer.isBuffer(buffer) && buffer.length > 0) {
+        return buffer;
+      }
+
+      throw new Error('Buffer vacío recibido del CDN');
+    } catch (err) {
+      const reason = err?.cause?.code || err?.code || err?.message || String(err);
+
+      if (attempt < retries) {
+        console.warn(
+          `[NET WARN] Descarga interrumpida id=${msgId} (${reason}). Reintentando en ${MEDIA_RETRY_DELAY_MS}ms...`
+        );
+        await sleep(MEDIA_RETRY_DELAY_MS);
+        continue;
+      }
+
+      console.error(`[MEDIA FAIL] id=${msgId} motivo=${reason}`);
+      return null;
+    }
+  }
+
+  return null;
+}
+
 /**
  * Descarga bajo demanda los buffers de imágenes pendientes dentro de un bloque paginado (<= 30 mensajes),
  * cachea los Data URLs resueltos en store.js y omite rawMsg antes de emitir por Socket.io.
@@ -529,9 +656,6 @@ async function hydrateMediaBatch(chatId, messagesBatch = [], { forceRetry = fals
   if (pendingIndices.length > 0) {
     let cursor = 0;
     const workerCount = Math.min(MEDIA_HYDRATION_CONCURRENCY, pendingIndices.length);
-    const reuploadRequest = activeSocket
-      ? (message) => activeSocket.updateMediaMessage(message)
-      : undefined;
 
     const runWorker = async () => {
       while (cursor < pendingIndices.length) {
@@ -552,56 +676,34 @@ async function hydrateMediaBatch(chatId, messagesBatch = [], { forceRetry = fals
           continue;
         }
 
-        try {
-          const buffer = await downloadMediaMessage(
-            unwrappedRawMsg,
-            'buffer',
-            {},
-            {
-              logger: baileysLogger,
-              reuploadRequest,
-            }
-          );
+        const buffer = await safeDownloadMedia(unwrappedRawMsg, 1);
 
-          if (
-            Buffer.isBuffer(buffer) &&
-            buffer.length > 0 &&
-            buffer.length <= MAX_IMAGE_BYTES
-          ) {
-            const safeMime = msg.mimetype || 'image/jpeg';
-            const dataUrl = `data:${safeMime};base64,${buffer.toString('base64')}`;
-            const updated = attachMediaUrl(chatId, msg.id, dataUrl, safeMime);
-            console.log(
-              `[MEDIA OK] id=${msg.id} chat=${chatId} size=${buffer.length}B`
-            );
-            io.emit('message:media-updated', {
-              ok: true,
-              chatId,
-              messageId: msg.id,
-              mediaUrl: dataUrl,
-              isThumbnail: false,
-            });
-            hydrated[currentIndex] = updated || {
-              ...msg,
-              mediaUrl: dataUrl,
-              isThumbnail: false,
-              mediaExpired: false,
-              canRetry: false,
-            };
-          } else {
-            console.error(
-              `[MEDIA FAIL] id=${msg.id} motivo=Buffer vacío o excede el límite (${buffer?.length ?? 0}B)`
-            );
-            hydrated[currentIndex] = {
-              ...msg,
-              mediaExpired: !msg.mediaUrl,
-              canRetry: true,
-            };
-          }
-        } catch (err) {
-          console.error(
-            `[MEDIA FAIL] id=${msg.id} motivo=${err?.message || String(err)}`
+        if (
+          Buffer.isBuffer(buffer) &&
+          buffer.length > 0 &&
+          buffer.length <= MAX_IMAGE_BYTES
+        ) {
+          const safeMime = msg.mimetype || 'image/jpeg';
+          const dataUrl = `data:${safeMime};base64,${buffer.toString('base64')}`;
+          const updated = attachMediaUrl(chatId, msg.id, dataUrl, safeMime);
+          console.log(
+            `[MEDIA OK] id=${msg.id} chat=${chatId} size=${buffer.length}B`
           );
+          io.emit('message:media-updated', {
+            ok: true,
+            chatId,
+            messageId: msg.id,
+            mediaUrl: dataUrl,
+            isThumbnail: false,
+          });
+          hydrated[currentIndex] = updated || {
+            ...msg,
+            mediaUrl: dataUrl,
+            isThumbnail: false,
+            mediaExpired: false,
+            canRetry: false,
+          };
+        } else {
           // Conserva rawMsg en store.js y cualquier jpegThumbnail para permitir reintento bajo demanda
           hydrated[currentIndex] = {
             ...msg,
@@ -718,28 +820,14 @@ async function handleIncomingWAMessages(
       let rawMsgRef = normalizedMsg;
 
       if (downloadImages) {
-        const reuploadRequest = activeSocket
-          ? (message) => activeSocket.updateMediaMessage(message)
-          : undefined;
-        try {
-          const buffer = await downloadMediaMessage(
-            normalizedMsg,
-            'buffer',
-            {},
-            {
-              logger: baileysLogger,
-              reuploadRequest,
-            }
-          );
-
-          if (Buffer.isBuffer(buffer) && buffer.length > 0 && buffer.length <= MAX_IMAGE_BYTES) {
-            resolvedMediaUrl = `data:${extracted.mimetype};base64,${buffer.toString('base64')}`;
-            rawMsgRef = null;
-          }
-        } catch (error) {
-          if (emitRealtime) {
-            console.error('[MEDIA FAIL]', `id=${normalizedMsg.key?.id}`, `motivo=${error?.message || String(error)}`);
-          }
+        const buffer = await safeDownloadMedia(normalizedMsg, 1);
+        if (
+          Buffer.isBuffer(buffer) &&
+          buffer.length > 0 &&
+          buffer.length <= MAX_IMAGE_BYTES
+        ) {
+          resolvedMediaUrl = `data:${extracted.mimetype};base64,${buffer.toString('base64')}`;
+          rawMsgRef = null;
         }
       }
 
