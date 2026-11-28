@@ -251,21 +251,9 @@ function extractMessageContent(rawMessage) {
         ? content.imageMessage.caption
         : '';
 
-    let thumbnailUrl = null;
-    if (content.imageMessage.jpegThumbnail) {
-      try {
-        const thumbBuf = Buffer.isBuffer(content.imageMessage.jpegThumbnail)
-          ? content.imageMessage.jpegThumbnail
-          : typeof content.imageMessage.jpegThumbnail === 'string'
-            ? Buffer.from(content.imageMessage.jpegThumbnail, 'base64')
-            : Buffer.from(content.imageMessage.jpegThumbnail);
-        if (thumbBuf.length > 0) {
-          thumbnailUrl = `data:image/jpeg;base64,${thumbBuf.toString('base64')}`;
-        }
-      } catch {
-        thumbnailUrl = null;
-      }
-    }
+    const thumbnailUrl = extractThumbnailDataUrl(
+      content.imageMessage.jpegThumbnail
+    );
 
     return {
       kind: 'image',
@@ -328,6 +316,40 @@ function extractMessageContent(rawMessage) {
   return null;
 }
 
+function extractThumbnailDataUrl(jpegThumbnail) {
+  if (!jpegThumbnail) {
+    return null;
+  }
+
+  try {
+    let thumbBuf = null;
+    if (Buffer.isBuffer(jpegThumbnail)) {
+      thumbBuf = jpegThumbnail;
+    } else if (jpegThumbnail instanceof Uint8Array) {
+      thumbBuf = Buffer.from(jpegThumbnail);
+    } else if (typeof jpegThumbnail === 'string' && jpegThumbnail.length > 0) {
+      thumbBuf = jpegThumbnail.startsWith('data:image/')
+        ? null
+        : Buffer.from(jpegThumbnail, 'base64');
+      if (jpegThumbnail.startsWith('data:image/')) {
+        return jpegThumbnail;
+      }
+    } else if (typeof jpegThumbnail === 'object') {
+      const bytes = Object.values(jpegThumbnail).filter((v) => typeof v === 'number');
+      if (bytes.length > 0) {
+        thumbBuf = Buffer.from(bytes);
+      }
+    }
+
+    if (thumbBuf && thumbBuf.length > 0) {
+      return `data:image/jpeg;base64,${thumbBuf.toString('base64')}`;
+    }
+  } catch {
+    return null;
+  }
+
+  return null;
+}
 function resolveIncomingChatId(waMessage) {
   const key = waMessage?.key;
   if (!key) {
@@ -383,7 +405,7 @@ function parseIncomingImagePayload(base64Data, fallbackMime = 'image/jpeg') {
  * Descarga bajo demanda los buffers de imágenes pendientes dentro de un bloque paginado (<= 30 mensajes),
  * cachea los Data URLs resueltos en store.js y omite rawMsg antes de emitir por Socket.io.
  */
-async function hydrateMediaBatch(chatId, messagesBatch = []) {
+async function hydrateMediaBatch(chatId, messagesBatch = [], { forceRetry = false } = {}) {
   if (!Array.isArray(messagesBatch) || messagesBatch.length === 0) {
     return [];
   }
@@ -393,12 +415,10 @@ async function hydrateMediaBatch(chatId, messagesBatch = []) {
 
   for (let i = 0; i < hydrated.length; i += 1) {
     const msg = hydrated[i];
-    if (
-      msg?.type === 'image' &&
-      (!msg.mediaUrl || msg.isThumbnail) &&
-      msg.rawMsg &&
-      !msg.mediaExpired
-    ) {
+    const needsFullImage = !msg?.mediaUrl || Boolean(msg?.isThumbnail);
+    const eligible = forceRetry ? needsFullImage : needsFullImage && !msg?.mediaExpired;
+
+    if (msg?.type === 'image' && eligible && msg.rawMsg) {
       pendingIndices.push(i);
     }
   }
@@ -406,6 +426,9 @@ async function hydrateMediaBatch(chatId, messagesBatch = []) {
   if (pendingIndices.length > 0) {
     let cursor = 0;
     const workerCount = Math.min(MEDIA_HYDRATION_CONCURRENCY, pendingIndices.length);
+    const reuploadRequest = activeSocket
+      ? (message) => activeSocket.updateMediaMessage(message)
+      : undefined;
 
     const runWorker = async () => {
       while (cursor < pendingIndices.length) {
@@ -420,7 +443,7 @@ async function hydrateMediaBatch(chatId, messagesBatch = []) {
             {},
             {
               logger: baileysLogger,
-              reuploadRequest: activeSocket?.updateMediaMessage,
+              reuploadRequest,
             }
           );
 
@@ -437,19 +460,23 @@ async function hydrateMediaBatch(chatId, messagesBatch = []) {
               mediaUrl: dataUrl,
               isThumbnail: false,
               mediaExpired: false,
+              canRetry: false,
             };
           } else {
-            const expired = markMediaExpired(chatId, msg.id);
-            hydrated[currentIndex] = expired || {
+            console.error('[MEDIA ERROR]', msg.id, 'Buffer vacío o excede el límite');
+            hydrated[currentIndex] = {
               ...msg,
-              mediaExpired: true,
+              mediaExpired: !msg.mediaUrl,
+              canRetry: true,
             };
           }
-        } catch {
-          const expired = markMediaExpired(chatId, msg.id);
-          hydrated[currentIndex] = expired || {
+        } catch (err) {
+          console.error('[MEDIA ERROR]', msg.id, err?.message || String(err));
+          // Conserva rawMsg en store.js y cualquier jpegThumbnail para permitir reintento bajo demanda
+          hydrated[currentIndex] = {
             ...msg,
-            mediaExpired: true,
+            mediaExpired: !msg.mediaUrl,
+            canRetry: true,
           };
         }
       }
