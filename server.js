@@ -54,7 +54,80 @@ const BASE_RECONNECT_DELAY_MS = 3000;
 const MAX_RECONNECT_DELAY_MS = 30000;
 const MAX_IMAGE_BYTES = 12 * 1024 * 1024;
 const MEDIA_HYDRATION_CONCURRENCY = 3;
+const MEDIA_RETRY_DELAY_MS = 1500;
 const baileysLogger = pino({ level: 'silent' });
+
+const TRANSIENT_NETWORK_CODES = new Set([
+  'UND_ERR_RES_CONTENT_LENGTH_MISMATCH',
+  'UND_ERR_BODY_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_SOCKET',
+  'UND_ERR_ABORTED',
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'EPIPE',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'ECONNREFUSED',
+  'ERR_HTTP2_STREAM_ERROR',
+  'ERR_STREAM_PREMATURE_CLOSE',
+]);
+
+function isTransientNetworkError(err) {
+  if (!err) {
+    return false;
+  }
+
+  const candidates = [err, err.cause].filter(Boolean);
+  for (const item of candidates) {
+    const code = String(item?.code || '');
+    const name = String(item?.name || '');
+    const message = String(item?.message || '');
+
+    if (TRANSIENT_NETWORK_CODES.has(code)) {
+      return true;
+    }
+    if (
+      name === 'ResponseContentLengthMismatchError' ||
+      /UND_ERR_|terminated|ECONNRESET|ETIMEDOUT|socket hang up|Premature close|ContentLengthMismatch|undici|http2/i.test(
+        `${name} ${code} ${message}`
+      )
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+process.on('uncaughtException', (err) => {
+  if (isTransientNetworkError(err)) {
+    console.warn(
+      '[NET WARN] Error transitorio interceptado:',
+      err?.message || String(err)
+    );
+    return;
+  }
+
+  console.error('[FATAL] uncaughtException:', err);
+  if (err?.code === 'EADDRINUSE') {
+    process.exit(1);
+  }
+});
+
+process.on('unhandledRejection', (reason) => {
+  const err = reason instanceof Error ? reason : new Error(String(reason));
+  if (isTransientNetworkError(err)) {
+    console.warn(
+      '[NET WARN] Error transitorio interceptado:',
+      err.message || String(reason)
+    );
+    return;
+  }
+
+  console.error('[SERVER ERROR] unhandledRejection:', err.message || reason);
+});
 
 // Soporta tanto export default ESM (Baileys v7+) como interop CJS (Baileys v6)
 const createWASocket =
