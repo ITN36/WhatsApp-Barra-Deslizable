@@ -357,7 +357,7 @@ function renderEmptyMessages(text) {
   elements.messagesContainer.appendChild(emptyEl);
 }
 
-function createMessageElement(msg) {
+function renderMessageBubble(msg) {
   const row = document.createElement('div');
   row.className = `message-row ${msg.fromMe ? 'from-me' : 'from-them'}`;
   if (msg.id) {
@@ -367,23 +367,37 @@ function createMessageElement(msg) {
   const bubble = document.createElement('div');
   bubble.className = 'message-bubble';
 
-  const isImage = msg.type === 'image' && isSafeImageDataUrl(msg.mediaUrl);
+  const isImageMessage = msg.type === 'image';
+  const hasValidImage = isImageMessage && isSafeImageDataUrl(msg.mediaUrl);
+  const showExpiredState =
+    isImageMessage &&
+    (Boolean(msg.mediaExpired) && (!hasValidImage || Boolean(msg.isThumbnail)));
   const safeText = toSafeText(msg.text);
 
-  if (isImage) {
-    bubble.classList.add('has-media');
-    const imgEl = document.createElement('img');
-    imgEl.className = 'message-image';
-    imgEl.src = msg.mediaUrl;
-    imgEl.alt = safeText || 'Imagen de WhatsApp';
-    imgEl.loading = 'lazy';
-    imgEl.addEventListener('click', () => {
-      openImageLightbox(msg.mediaUrl, safeText);
-    });
-    bubble.appendChild(imgEl);
+  if (isImageMessage) {
+    if (showExpiredState || !hasValidImage) {
+      const expiredEl = document.createElement('div');
+      expiredEl.className = 'message-media-expired';
+      expiredEl.textContent = '⚠️ Imagen no disponible en historial';
+      bubble.appendChild(expiredEl);
+    } else {
+      bubble.classList.add('has-media');
+      const imgEl = document.createElement('img');
+      imgEl.className = 'message-image';
+      if (msg.isThumbnail) {
+        imgEl.classList.add('is-thumbnail');
+      }
+      imgEl.src = msg.mediaUrl;
+      imgEl.alt = safeText || 'Imagen de WhatsApp';
+      imgEl.loading = 'lazy';
+      imgEl.addEventListener('click', () => {
+        openImageLightbox(msg.mediaUrl, safeText);
+      });
+      bubble.appendChild(imgEl);
+    }
   }
 
-  if (!isImage || safeText.trim().length > 0) {
+  if (!isImageMessage || safeText.trim().length > 0) {
     const textEl = document.createElement('p');
     textEl.className = 'message-text';
     textEl.textContent = safeText;
@@ -478,7 +492,7 @@ function renderMessages(messages = []) {
       }
       state.renderedMessageIds.add(msg.id);
     }
-    fragment.appendChild(createMessageElement(msg));
+    fragment.appendChild(renderMessageBubble(msg));
   }
 
   elements.messagesContainer.appendChild(fragment);
@@ -508,7 +522,7 @@ function prependOlderMessages(olderMessages = []) {
       }
       state.renderedMessageIds.add(msg.id);
     }
-    fragment.appendChild(createMessageElement(msg));
+    fragment.appendChild(renderMessageBubble(msg));
     addedCount += 1;
   }
 
@@ -543,7 +557,7 @@ function appendMessage(msg) {
     state.renderedMessageIds.add(msg.id);
   }
 
-  elements.messagesContainer.appendChild(createMessageElement(msg));
+  elements.messagesContainer.appendChild(renderMessageBubble(msg));
   state.loadedMessagesCount += 1;
   scrollMessagesToBottom(true);
 }
