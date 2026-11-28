@@ -457,10 +457,23 @@ async function hydrateMediaBatch(chatId, messagesBatch = [], { forceRetry = fals
         const currentIndex = pendingIndices[cursor];
         cursor += 1;
         const msg = hydrated[currentIndex];
+        const unwrappedRawMsg = unwrapMessage(msg.rawMsg);
+
+        if (!unwrappedRawMsg?.message?.imageMessage) {
+          console.error(
+            `[MEDIA FAIL] id=${msg.id} motivo=imageMessage no encontrado tras unwrapMessage`
+          );
+          hydrated[currentIndex] = {
+            ...msg,
+            mediaExpired: !msg.mediaUrl,
+            canRetry: false,
+          };
+          continue;
+        }
 
         try {
           const buffer = await downloadMediaMessage(
-            msg.rawMsg,
+            unwrappedRawMsg,
             'buffer',
             {},
             {
@@ -477,6 +490,9 @@ async function hydrateMediaBatch(chatId, messagesBatch = [], { forceRetry = fals
             const safeMime = msg.mimetype || 'image/jpeg';
             const dataUrl = `data:${safeMime};base64,${buffer.toString('base64')}`;
             const updated = attachMediaUrl(chatId, msg.id, dataUrl, safeMime);
+            console.log(
+              `[MEDIA OK] id=${msg.id} chat=${chatId} size=${buffer.length}B`
+            );
             hydrated[currentIndex] = updated || {
               ...msg,
               mediaUrl: dataUrl,
@@ -485,7 +501,9 @@ async function hydrateMediaBatch(chatId, messagesBatch = [], { forceRetry = fals
               canRetry: false,
             };
           } else {
-            console.error('[MEDIA ERROR]', msg.id, 'Buffer vacío o excede el límite');
+            console.error(
+              `[MEDIA FAIL] id=${msg.id} motivo=Buffer vacío o excede el límite (${buffer?.length ?? 0}B)`
+            );
             hydrated[currentIndex] = {
               ...msg,
               mediaExpired: !msg.mediaUrl,
@@ -493,7 +511,9 @@ async function hydrateMediaBatch(chatId, messagesBatch = [], { forceRetry = fals
             };
           }
         } catch (err) {
-          console.error('[MEDIA ERROR]', msg.id, err?.message || String(err));
+          console.error(
+            `[MEDIA FAIL] id=${msg.id} motivo=${err?.message || String(err)}`
+          );
           // Conserva rawMsg en store.js y cualquier jpegThumbnail para permitir reintento bajo demanda
           hydrated[currentIndex] = {
             ...msg,
