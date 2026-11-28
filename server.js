@@ -358,18 +358,23 @@ function parseIncomingImagePayload(base64Data, fallbackMime = 'image/jpeg') {
   };
 }
 
-function emitOpenChatHistories() {
+function emitOpenChatHistories(filterChatIds = null) {
   for (const connectedSocket of io.sockets.sockets.values()) {
     const openChatId = connectedSocket.data?.activeChatId;
-    if (openChatId) {
-      const page = getChatMessagesPage(openChatId, 0, MESSAGES_PAGE_SIZE);
-      connectedSocket.emit('chat:history', {
-        chatId: page.chatId,
-        messages: page.messages,
-        totalMessages: page.totalMessages,
-        hasMore: page.hasMore,
-      });
+    if (!openChatId) {
+      continue;
     }
+    if (filterChatIds && !filterChatIds.has(openChatId)) {
+      continue;
+    }
+    const page = getChatMessagesPage(openChatId, 0, MESSAGES_PAGE_SIZE);
+    connectedSocket.emit('chat:history', {
+      chatId: page.chatId,
+      messages: page.messages,
+      totalMessages: page.totalMessages,
+      hasMore: page.hasMore,
+      isLiveRefresh: true,
+    });
   }
 }
 
@@ -384,6 +389,7 @@ async function handleIncomingWAMessages(
 ) {
   let hasChanges = false;
   let downloadedImagesCount = 0;
+  const touchedChatIds = new Set();
 
   for (const msg of messages) {
     const chatId = resolveIncomingChatId(msg);
@@ -489,6 +495,7 @@ async function handleIncomingWAMessages(
 
     if (result.added) {
       hasChanges = true;
+      touchedChatIds.add(chatId);
     }
 
     if (emitRealtime && !fromMe && chatIsOpen && msg.key) {
@@ -507,6 +514,8 @@ async function handleIncomingWAMessages(
   if (emitRealtime && hasChanges) {
     emitChatsUpdate();
   }
+
+  return { hasChanges, touchedChatIds };
 }
 
 io.on('connection', (socket) => {
@@ -1045,11 +1054,15 @@ async function startWhatsApp() {
       return;
     }
 
-    await handleIncomingWAMessages(messages, {
+    const { touchedChatIds } = await handleIncomingWAMessages(messages, {
       emitRealtime: true,
       incrementUnread: type === 'notify',
       downloadImages: true,
     });
+
+    if (touchedChatIds.size > 0) {
+      emitOpenChatHistories(touchedChatIds);
+    }
   });
 
   sock.ev.on('messages.update', (updates = []) => {

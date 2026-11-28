@@ -1477,13 +1477,32 @@ socket.on('chats:init', handleChatsInit);
 socket.on('chats:update', handleChatsUpdate);
 socket.on('chats:more', handleChatsMore);
 
-socket.on('chat:history', ({ chatId, messages, hasMore }) => {
+socket.on('chat:history', ({ chatId, messages, hasMore, isLiveRefresh }) => {
   if (chatId !== state.selectedChatId) {
     return;
   }
+
+  const incoming = Array.isArray(messages) ? messages : [];
   state.hasMoreMessages = Boolean(hasMore);
   state.isLoadingMoreMessages = false;
-  renderMessages(messages);
+
+  if (isLiveRefresh && state.loadedMessagesCount > 0) {
+    const container = elements.messagesContainer;
+    const distanceFromBottom =
+      container.scrollHeight - container.scrollTop - container.clientHeight;
+    const isNearBottom = distanceFromBottom < 80;
+
+    if (!isNearBottom) {
+      for (const msg of incoming) {
+        if (msg?.id && !state.renderedMessageIds.has(msg.id)) {
+          appendMessage(msg);
+        }
+      }
+      return;
+    }
+  }
+
+  renderMessages(incoming);
 });
 
 socket.on('chat:more-messages', ({ chatId, messages, hasMore }) => {
