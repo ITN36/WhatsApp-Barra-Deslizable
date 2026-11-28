@@ -112,10 +112,27 @@ export function extractImageFromWAMessage(waMessage) {
   const caption =
     typeof imageMessage.caption === 'string' ? imageMessage.caption : '';
 
+  let thumbnailUrl = null;
+  if (imageMessage.jpegThumbnail) {
+    try {
+      const thumbBuf = Buffer.isBuffer(imageMessage.jpegThumbnail)
+        ? imageMessage.jpegThumbnail
+        : typeof imageMessage.jpegThumbnail === 'string'
+          ? Buffer.from(imageMessage.jpegThumbnail, 'base64')
+          : Buffer.from(imageMessage.jpegThumbnail);
+      if (thumbBuf.length > 0) {
+        thumbnailUrl = `data:image/jpeg;base64,${thumbBuf.toString('base64')}`;
+      }
+    } catch {
+      thumbnailUrl = null;
+    }
+  }
+
   return {
     imageMessage,
     caption,
     mimetype,
+    thumbnailUrl,
   };
 }
 
@@ -526,7 +543,19 @@ export function upsertChats(chats = []) {
 }
 
 /**
- * Agrega un mensaje normalizado (texto o imagen) al historial del chat (máximo 200 recientes) y reordena la actividad.
+ * Elimina la referencia pesada rawMsg antes de serializar mensajes hacia Socket.io.
+ */
+export function sanitizeMessageForClient(message) {
+  if (!message) {
+    return null;
+  }
+  const { rawMsg: _omitRawMsg, ...publicMessage } = message;
+  return publicMessage;
+}
+
+/**
+ * Agrega un mensaje normalizado (texto o imagen, con soporte de carga diferida via rawMsg)
+ * al historial del chat (máximo 200 recientes) y reordena la actividad.
  */
 export function addMessage(rawChatId, messageData, options = {}) {
   const chatId = canonicalizeChatId(rawChatId);
@@ -546,11 +575,17 @@ export function addMessage(rawChatId, messageData, options = {}) {
       : type === 'image'
         ? 'image/jpeg'
         : null;
+  const rawMsg =
+    type === 'image' && messageData?.rawMsg ? messageData.rawMsg : null;
+  const isThumbnail =
+    type === 'image' ? Boolean(messageData?.isThumbnail && mediaUrl) : false;
+  const mediaExpired =
+    type === 'image' ? Boolean(messageData?.mediaExpired) : false;
 
   if (type === 'text' && !text) {
     return { added: false, message: null, chat: null };
   }
-  if (type === 'image' && !mediaUrl) {
+  if (type === 'image' && !mediaUrl && !rawMsg && !mediaExpired) {
     return { added: false, message: null, chat: null };
   }
 
@@ -565,7 +600,15 @@ export function addMessage(rawChatId, messageData, options = {}) {
     fromMe,
     type,
     text,
-    ...(type === 'image' ? { mediaUrl, mimetype } : {}),
+    ...(type === 'image'
+      ? {
+          mediaUrl,
+          mimetype,
+          isThumbnail,
+          mediaExpired,
+          rawMsg,
+        }
+      : {}),
     timestamp: normalizeTimestamp(messageData.timestamp, { fallbackNow: true }),
     ...(resolvedStatus ? { status: resolvedStatus } : {}),
   };
@@ -581,9 +624,15 @@ export function addMessage(rawChatId, messageData, options = {}) {
     if (resolvedStatus && duplicate.status !== resolvedStatus) {
       duplicate.status = resolvedStatus;
     }
+    if (type === 'image' && mediaUrl && (!duplicate.mediaUrl || duplicate.isThumbnail) && !isThumbnail) {
+      duplicate.mediaUrl = mediaUrl;
+      duplicate.isThumbnail = false;
+      duplicate.mediaExpired = false;
+      duplicate.rawMsg = null;
+    }
     return {
       added: false,
-      message: { ...duplicate },
+      message: sanitizeMessageForClient(duplicate),
       chat: chatsMap.get(chatId) ? { ...chatsMap.get(chatId) } : null,
     };
   }
@@ -639,9 +688,64 @@ export function addMessage(rawChatId, messageData, options = {}) {
 
   return {
     added: true,
-    message: { ...normalizedMessage },
+    message: sanitizeMessageForClient(normalizedMessage),
     chat: updatedChat,
   };
+}
+
+/**
+ * Cachea el Data URL completo descargado bajo demanda y libera rawMsg para optimizar RAM.
+ */
+export function attachMediaUrl(rawChatId, messageId, mediaUrl, mimetype = null) {
+  const chatId = canonicalizeChatId(rawChatId);
+  if (!chatId || !messageId || typeof mediaUrl !== 'string' || !mediaUrl) {
+    return null;
+  }
+
+  const list = messagesMap.get(chatId);
+  if (!list) {
+    return null;
+  }
+
+  const target = list.find((msg) => msg.id === messageId);
+  if (!target) {
+    return null;
+  }
+
+  target.mediaUrl = mediaUrl;
+  if (mimetype) {
+    target.mimetype = mimetype;
+  }
+  target.isThumbnail = false;
+  target.mediaExpired = false;
+  target.rawMsg = null;
+
+  return sanitizeMessageForClient(target);
+}
+
+/**
+ * Marca un archivo multimedia histórico como expirado y libera rawMsg para no reintentar descargas fallidas.
+ */
+export function markMediaExpired(rawChatId, messageId) {
+  const chatId = canonicalizeChatId(rawChatId);
+  if (!chatId || !messageId) {
+    return null;
+  }
+
+  const list = messagesMap.get(chatId);
+  if (!list) {
+    return null;
+  }
+
+  const target = list.find((msg) => msg.id === messageId);
+  if (!target) {
+    return null;
+  }
+
+  target.mediaExpired = true;
+  target.rawMsg = null;
+
+  return sanitizeMessageForClient(target);
 }
 
 /**
@@ -711,7 +815,7 @@ export function updateMessageStatus(rawChatId, messageId, status) {
   }
 
   target.status = status;
-  return { ...target };
+  return sanitizeMessageForClient(target);
 }
 
 function getStoredMessageCount(chatId) {
@@ -782,25 +886,30 @@ export function getChatsPage(offset = 0, limit = CHATS_PAGE_SIZE, searchQuery = 
 }
 
 /**
- * Devuelve todos los mensajes almacenados en memoria para un chat (hasta 200).
+ * Devuelve todos los mensajes almacenados en memoria para un chat (hasta 200, sin rawMsg por defecto).
  */
-export function getChatMessages(rawChatId) {
+export function getChatMessages(rawChatId, { includeRaw = false } = {}) {
   const chatId = canonicalizeChatId(rawChatId);
   if (!chatId) {
     return [];
   }
 
   const list = messagesMap.get(chatId);
-  return list ? list.map((msg) => ({ ...msg })) : [];
+  if (!list) {
+    return [];
+  }
+  return list.map((msg) => (includeRaw ? { ...msg } : sanitizeMessageForClient(msg)));
 }
 
 /**
  * Devuelve un bloque paginado de mensajes (30 en 30 desde los más recientes hacia los más antiguos).
+ * Usa includeRaw: true únicamente en backend cuando se requiera hidratar multimedia bajo demanda.
  */
 export function getChatMessagesPage(
   rawChatId,
   offset = 0,
-  limit = MESSAGES_PAGE_SIZE
+  limit = MESSAGES_PAGE_SIZE,
+  { includeRaw = false } = {}
 ) {
   const chatId = canonicalizeChatId(rawChatId);
   const safeOffset = Math.max(0, Number.parseInt(offset, 10) || 0);
@@ -820,7 +929,9 @@ export function getChatMessagesPage(
   const total = list.length;
   const end = Math.max(0, total - safeOffset);
   const start = Math.max(0, end - safeLimit);
-  const slice = list.slice(start, end).map((msg) => ({ ...msg }));
+  const slice = list
+    .slice(start, end)
+    .map((msg) => (includeRaw ? { ...msg } : sanitizeMessageForClient(msg)));
 
   return {
     chatId,
