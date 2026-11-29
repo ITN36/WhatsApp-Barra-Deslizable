@@ -12,6 +12,7 @@ const elements = {
   chatListWrapper: document.querySelector('.chat-list-wrapper'),
   chatList: document.getElementById('chat-list'),
   chatListEmpty: document.getElementById('chat-list-empty'),
+  btnToggleSound: document.getElementById('btn-toggle-sound'),
   btnLogout: document.getElementById('btn-logout'),
   btnToggleSidebar: document.getElementById('btn-toggle-sidebar'),
   activeChatName: document.getElementById('active-chat-name'),
@@ -3053,6 +3054,98 @@ elements.messageForm.addEventListener('submit', (event) => {
   submitMessage();
 });
 
+const SOUND_PREF_KEY = 'whatsapp_sound_enabled';
+let notificationAudioCtx = null;
+
+function isNotificationSoundEnabled() {
+  try {
+    const raw = localStorage.getItem(SOUND_PREF_KEY);
+    return raw === null ? true : raw !== 'false';
+  } catch {
+    return true;
+  }
+}
+
+function setNotificationSoundEnabled(enabled) {
+  try {
+    localStorage.setItem(SOUND_PREF_KEY, enabled ? 'true' : 'false');
+  } catch {
+    // Ignorar si localStorage no está disponible
+  }
+  updateSoundToggleButton(enabled);
+}
+
+function updateSoundToggleButton(enabled = isNotificationSoundEnabled()) {
+  if (!elements.btnToggleSound) {
+    return;
+  }
+  elements.btnToggleSound.textContent = enabled ? '🔔' : '🔕';
+  elements.btnToggleSound.title = enabled
+    ? 'Silenciar notificaciones de sonido'
+    : 'Activar notificaciones de sonido';
+  elements.btnToggleSound.setAttribute('aria-pressed', String(enabled));
+}
+
+function unlockNotificationAudio() {
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtx) {
+    return null;
+  }
+  if (!notificationAudioCtx) {
+    notificationAudioCtx = new AudioCtx();
+  }
+  if (notificationAudioCtx.state === 'suspended') {
+    notificationAudioCtx.resume().catch(() => {});
+  }
+  return notificationAudioCtx;
+}
+
+function playIncomingNotificationSound() {
+  if (!isNotificationSoundEnabled()) {
+    return;
+  }
+  const ctx = unlockNotificationAudio();
+  if (!ctx || ctx.state !== 'running') {
+    return;
+  }
+
+  try {
+    const now = ctx.currentTime;
+    const playTone = (startTime, freq, duration, peakGain) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, startTime);
+      gain.gain.setValueAtTime(0.0001, startTime);
+      gain.gain.exponentialRampToValueAtTime(peakGain, startTime + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, startTime + duration);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(startTime);
+      osc.stop(startTime + duration + 0.01);
+    };
+
+    // Doble chime suave estilo mensajería
+    playTone(now, 660, 0.11, 0.08);
+    playTone(now + 0.095, 880, 0.14, 0.07);
+  } catch {
+    // Ignorar errores de audio del navegador
+  }
+}
+
+updateSoundToggleButton();
+window.addEventListener('pointerdown', unlockNotificationAudio, { once: true });
+window.addEventListener('keydown', unlockNotificationAudio, { once: true });
+
+elements.btnToggleSound?.addEventListener('click', () => {
+  unlockNotificationAudio();
+  const next = !isNotificationSoundEnabled();
+  setNotificationSoundEnabled(next);
+  if (next) {
+    playIncomingNotificationSound();
+  }
+});
+
 elements.btnLogout.addEventListener('click', () => {
   const confirmed = window.confirm(
     '¿Cerrar sesión y desvincular este navegador?'
@@ -3837,6 +3930,14 @@ socket.on(
 );
 
 socket.on('message:new', ({ chatId, message, chat, clientTempId }) => {
+  if (
+    message &&
+    !message.fromMe &&
+    (document.hidden || chatId !== state.selectedChatId)
+  ) {
+    playIncomingNotificationSound();
+  }
+
   if (chat) {
     const existingIndex = state.chats.findIndex((c) => c.id === chat.id);
     if (existingIndex >= 0) {
