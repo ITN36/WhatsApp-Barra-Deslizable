@@ -2117,6 +2117,7 @@ async function connectWhatsAppSocket() {
       }));
       upsertChats(normalizedChats);
       refreshAllChatNames();
+      flushSessionCacheSync();
 
       // Extrae también mensajes embebidos dentro de cada objeto chat si vienen en el lote
       const embeddedMessages = [];
@@ -2149,6 +2150,7 @@ async function connectWhatsAppSocket() {
       });
 
       emitChatsInit();
+      emitChatsUpdate();
       await emitOpenChatHistories();
     }
   );
@@ -2188,24 +2190,25 @@ async function connectWhatsAppSocket() {
     emitChatsUpdate();
   });
 
+  function handleContactSync(contacts = []) {
+    upsertContacts(normalizeIncomingContactBatch(contacts));
+    refreshAllChatNames();
+    flushSessionCacheSync();
+    emitChatsUpdate();
+  }
+
   sock.ev.on('contacts.upsert', (contacts = []) => {
     if (sock !== activeSocket) {
       return;
     }
-
-    upsertContacts(normalizeIncomingContactBatch(contacts));
-    refreshAllChatNames();
-    emitChatsUpdate();
+    handleContactSync(contacts);
   });
 
   sock.ev.on('contacts.update', (contacts = []) => {
     if (sock !== activeSocket) {
       return;
     }
-
-    upsertContacts(normalizeIncomingContactBatch(contacts));
-    refreshAllChatNames();
-    emitChatsUpdate();
+    handleContactSync(contacts);
   });
 
   sock.ev.on('messages.upsert', async ({ messages = [], type }) => {
@@ -2487,7 +2490,7 @@ process.on('SIGTERM', () => shutdown('SIGTERM'));
 const restoredCache = loadSessionCache();
 if (restoredCache.loaded) {
   console.log(
-    `[Cache] Restaurados ${restoredCache.chatsCount} chats y ${restoredCache.messagesCount} mensajes desde session_cache.json.`
+    `[CACHE] Restaurados ${restoredCache.chatsCount} chats, ${restoredCache.messagesCount} mensajes, ${restoredCache.namedContactsCount} contactos con nombre de agenda`
   );
 }
 

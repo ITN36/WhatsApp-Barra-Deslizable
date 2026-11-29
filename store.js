@@ -583,12 +583,31 @@ function formatCleanNumber(chatId) {
   return raw || chatId;
 }
 
+function getAlternateMexicoJid(rawJid) {
+  const normalized = normalizeJid(rawJid);
+  if (!normalized || !normalized.endsWith('@s.whatsapp.net')) {
+    return '';
+  }
+  const digits = stripJidDomain(normalized).replace(/\D/g, '');
+  if (/^521\d{10}$/.test(digits)) {
+    return `52${digits.slice(3)}@s.whatsapp.net`;
+  }
+  if (/^52\d{10}$/.test(digits)) {
+    return `521${digits.slice(2)}@s.whatsapp.net`;
+  }
+  return '';
+}
+
 function isFallbackName(chatId, name) {
   if (!name || typeof name !== 'string') {
     return true;
   }
   const trimmed = name.trim();
   if (!trimmed) {
+    return true;
+  }
+  // Números enmascarados por WhatsApp (ej. "+52∙∙∙∙∙∙∙∙∙91") no son nombres de agenda
+  if (/[•∙*]/.test(trimmed) && /^\+?[\d\s•∙*()-]+$/.test(trimmed)) {
     return true;
   }
   const raw = stripJidDomain(chatId);
@@ -611,20 +630,40 @@ function mergeContactRecords(existing, incoming) {
       : {
           id: incoming?.id || null,
           lid: null,
+          phoneNumber: null,
           name: null,
           verifiedName: null,
           notify: null,
         };
 
-  const incomingId = incoming?.id || base.id || null;
-  const incomingLid = incoming?.lid || base.lid || null;
+  const rawIncomingId = normalizeJid(incoming?.id || '');
+  const baseId = normalizeJid(base.id || '');
+  const incomingId =
+    (baseId && !baseId.endsWith('@lid') ? baseId : '') ||
+    (rawIncomingId && !rawIncomingId.endsWith('@lid') ? rawIncomingId : '') ||
+    baseId ||
+    rawIncomingId ||
+    null;
+  const incomingLid = normalizeJid(incoming?.lid || '') || base.lid || null;
+  const incomingPhone =
+    normalizePhoneFieldToJid(incoming?.phoneNumber || '') ||
+    (incomingId && !String(incomingId).endsWith('@lid') && !String(incomingId).endsWith('@g.us')
+      ? incomingId
+      : null) ||
+    base.phoneNumber ||
+    null;
 
-  // Regla estricta: nunca sobrescribir un contact.name (agenda) existente con notify/pushName
+  // Regla estricta: nunca sobrescribir un contact.name (agenda) existente con undefined, vacío o notify/pushName
+  const baseAddressName = cleanTextField(base.name);
+  const preservedBaseName =
+    baseAddressName && !isFallbackName(incomingId || '', baseAddressName)
+      ? baseAddressName
+      : null;
   const incomingAddressName = cleanTextField(incoming?.name);
   const nextName =
     incomingAddressName && !isFallbackName(incomingId || '', incomingAddressName)
       ? incomingAddressName
-      : base.name || null;
+      : preservedBaseName;
 
   const incomingVerified = cleanTextField(incoming?.verifiedName);
   const nextVerifiedName = incomingVerified || base.verifiedName || null;
@@ -635,10 +674,26 @@ function mergeContactRecords(existing, incoming) {
   return {
     id: incomingId,
     lid: incomingLid,
+    phoneNumber: incomingPhone,
     name: nextName,
     verifiedName: nextVerifiedName,
     notify: nextNotify,
   };
+}
+
+function lookupContactExactOrAlias(jid) {
+  if (!isSupportedChatId(jid)) {
+    return null;
+  }
+  const direct = contactsMap.get(jid);
+  if (direct) {
+    return direct;
+  }
+  const canonical = canonicalizeChatId(jid);
+  if (canonical && contactsMap.has(canonical)) {
+    return contactsMap.get(canonical);
+  }
+  return null;
 }
 
 function getContactRecord(rawChatId) {
@@ -646,13 +701,23 @@ function getContactRecord(rawChatId) {
   if (!isSupportedChatId(normalizedRaw)) {
     return null;
   }
-  const canonical = canonicalizeChatId(normalizedRaw);
-  return (
-    (canonical ? contactsMap.get(canonical) : null) ||
-    contactsMap.get(normalizedRaw) ||
-    contactsMap.get(rawChatId) ||
-    null
-  );
+
+  const direct =
+    lookupContactExactOrAlias(normalizedRaw) || contactsMap.get(rawChatId);
+  if (direct) {
+    return direct;
+  }
+
+  const canonical = canonicalizeChatId(normalizedRaw) || normalizedRaw;
+  const mxAlt = getAlternateMexicoJid(canonical);
+  if (mxAlt) {
+    const mxContact = lookupContactExactOrAlias(mxAlt);
+    if (mxContact) {
+      return mxContact;
+    }
+  }
+
+  return null;
 }
 
 /**
@@ -849,7 +914,11 @@ export function upsertContacts(contacts = []) {
     let existing = contactsMap.get(canonicalId) || null;
     if (!existing) {
       for (const candidate of candidateIds) {
-        const hit = contactsMap.get(candidate);
+        const hit =
+          contactsMap.get(candidate) ||
+          (getAlternateMexicoJid(candidate)
+            ? contactsMap.get(getAlternateMexicoJid(candidate))
+            : null);
         if (hit) {
           existing = hit;
           break;
@@ -860,17 +929,35 @@ export function upsertContacts(contacts = []) {
     const merged = mergeContactRecords(existing, {
       id: canonicalId,
       lid: rawLid || normalizeJid(existing?.lid) || null,
+      phoneNumber: rawPhone || existing?.phoneNumber || null,
       name: contact.name,
       verifiedName: contact.verifiedName,
       notify: contact.notify,
     });
 
-    contactsMap.set(canonicalId, merged);
-    for (const keyId of candidateIds) {
+    const keysToLink = new Set([
+      canonicalId,
+      ...candidateIds,
+      merged.id,
+      merged.lid ? normalizeJid(merged.lid) : '',
+      merged.phoneNumber ? normalizeJid(merged.phoneNumber) : '',
+      existing?.id ? normalizeJid(existing.id) : '',
+      existing?.lid ? normalizeJid(existing.lid) : '',
+      existing?.phoneNumber ? normalizeJid(existing.phoneNumber) : '',
+    ]);
+
+    for (const keyId of keysToLink) {
+      if (!isSupportedChatId(keyId)) {
+        continue;
+      }
       contactsMap.set(keyId, merged);
-    }
-    if (merged.lid) {
-      contactsMap.set(normalizeJid(merged.lid), merged);
+      const mxAlt = getAlternateMexicoJid(keyId);
+      if (mxAlt) {
+        const currentAlt = contactsMap.get(mxAlt);
+        if (!currentAlt || currentAlt === existing) {
+          contactsMap.set(mxAlt, merged);
+        }
+      }
     }
 
     const existingChat = chatsMap.get(canonicalId);
@@ -1956,9 +2043,11 @@ export function flushSessionCacheSync(filePath = activeCacheFile) {
 
     const uniqueContacts = new Map();
     for (const contact of contactsMap.values()) {
-      if (contact?.id) {
-        uniqueContacts.set(contact.id, contact);
+      const key = canonicalizeChatId(contact?.id) || normalizeJid(contact?.id || '');
+      if (!key) {
+        continue;
       }
+      uniqueContacts.set(key, mergeContactRecords(uniqueContacts.get(key), contact));
     }
 
     const payload = {
@@ -2143,17 +2232,41 @@ export function loadSessionCache(filePath = DEFAULT_CACHE_FILE) {
 
     refreshAllChatNames();
     cacheDirty = false;
+
+    const namedContactsCount = countNamedContacts();
     return {
       loaded: true,
       chatsCount: chatsMap.size,
       messagesCount: loadedMessagesCount,
+      namedContactsCount,
     };
   } catch (error) {
     console.warn('[Cache] No se pudo leer session_cache.json:', error.message);
-    return { loaded: false, chatsCount: 0, messagesCount: 0 };
+    return {
+      loaded: false,
+      chatsCount: 0,
+      messagesCount: 0,
+      namedContactsCount: 0,
+    };
   } finally {
     cacheLoading = false;
   }
+}
+
+export function countNamedContacts() {
+  const unique = new Set();
+  for (const contact of contactsMap.values()) {
+    const key = canonicalizeChatId(contact?.id) || contact?.id;
+    if (
+      key &&
+      contact?.name &&
+      !isFallbackName(key, contact.name) &&
+      !String(key).endsWith('@g.us')
+    ) {
+      unique.add(key);
+    }
+  }
+  return unique.size;
 }
 
 /**
