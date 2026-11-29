@@ -276,9 +276,21 @@ function mergeChatEntries(aliasId, canonicalId) {
     unreadKeysMap.delete(aliasId);
   }
 
-  const aliasContactName = contactsMap.get(aliasId);
-  if (aliasContactName && !contactsMap.has(canonicalId)) {
-    contactsMap.set(canonicalId, aliasContactName);
+  const aliasContact = contactsMap.get(aliasId);
+  if (aliasContact) {
+    const existingContact = contactsMap.get(canonicalId);
+    const mergedContact = mergeContactRecords(existingContact, {
+      ...aliasContact,
+      id: canonicalId,
+      lid:
+        aliasContact.lid ||
+        existingContact?.lid ||
+        (aliasId.endsWith('@lid') ? aliasId : null),
+    });
+    contactsMap.set(canonicalId, mergedContact);
+    if (mergedContact.lid) {
+      contactsMap.set(mergedContact.lid, mergedContact);
+    }
   }
 
   const aliasAnchor = chatAnchorsMap.get(aliasId);
@@ -312,15 +324,16 @@ function mergeChatEntries(aliasId, canonicalId) {
           ? aliasChat.lastMessage || existingCanonical?.lastMessage || ''
           : existingCanonical?.lastMessage || aliasChat.lastMessage || '';
 
-    const preferredName = !isFallbackName(canonicalId, existingCanonical?.name)
-      ? existingCanonical?.name
-      : !isFallbackName(aliasId, aliasChat.name)
-        ? aliasChat.name
-        : existingCanonical?.name || aliasChat.name;
+    const bestSubject =
+      existingCanonical?.subject || aliasChat.subject || undefined;
 
     chatsMap.set(canonicalId, {
       id: canonicalId,
-      name: resolveChatName(canonicalId, preferredName, existingCanonical?.name),
+      ...(bestSubject ? { subject: bestSubject } : {}),
+      name: resolveChatName(canonicalId, {
+        subject: bestSubject,
+        name: existingCanonical?.name || aliasChat.name,
+      }),
       lastMessage: bestLastMessage,
       timestamp: bestTimestamp,
       unreadCount: Math.max(
@@ -358,30 +371,184 @@ export function registerJidAlias(jidA, jidB) {
   return canonical;
 }
 
-function fallbackNameFromJid(chatId) {
-  return chatId.split('@')[0] || chatId;
+function stripJidDomain(chatId) {
+  if (typeof chatId !== 'string') {
+    return '';
+  }
+  return chatId.split('@')[0].split(':')[0];
+}
+
+function formatCleanNumber(chatId) {
+  if (typeof chatId !== 'string' || !chatId) {
+    return '';
+  }
+  const raw = stripJidDomain(chatId);
+  const digits = raw.replace(/\D/g, '');
+
+  // México móvil WhatsApp: 521 + 10 dígitos -> +52 XXX XXX XXXX
+  if (/^521\d{10}$/.test(digits)) {
+    const local = digits.slice(3);
+    return `+52 ${local.slice(0, 3)} ${local.slice(3, 6)} ${local.slice(6)}`;
+  }
+
+  // México estándar: 52 + 10 dígitos -> +52 XXX XXX XXXX
+  if (/^52\d{10}$/.test(digits)) {
+    const local = digits.slice(2);
+    return `+52 ${local.slice(0, 3)} ${local.slice(3, 6)} ${local.slice(6)}`;
+  }
+
+  // Otros números internacionales en @s.whatsapp.net
+  if (!chatId.endsWith('@lid') && /^\d{10,15}$/.test(digits)) {
+    return `+${digits}`;
+  }
+
+  return raw || chatId;
 }
 
 function isFallbackName(chatId, name) {
-  if (!name) {
+  if (!name || typeof name !== 'string') {
     return true;
   }
-  const fallback = fallbackNameFromJid(chatId);
-  return name === fallback || name === chatId;
+  const trimmed = name.trim();
+  if (!trimmed) {
+    return true;
+  }
+  const raw = stripJidDomain(chatId);
+  const formatted = formatCleanNumber(chatId);
+  return trimmed === raw || trimmed === chatId || trimmed === formatted;
 }
 
-function resolveChatName(chatId, preferredName, existingName) {
-  const contactName = contactsMap.get(chatId);
-  if (preferredName && !isFallbackName(chatId, preferredName)) {
-    return preferredName;
+function cleanTextField(value) {
+  if (typeof value !== 'string') {
+    return null;
   }
-  if (contactName && !isFallbackName(chatId, contactName)) {
-    return contactName;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function mergeContactRecords(existing, incoming) {
+  const base =
+    existing && typeof existing === 'object'
+      ? existing
+      : {
+          id: incoming?.id || null,
+          lid: null,
+          name: null,
+          verifiedName: null,
+          notify: null,
+        };
+
+  const incomingId = incoming?.id || base.id || null;
+  const incomingLid = incoming?.lid || base.lid || null;
+
+  // Regla estricta: nunca sobrescribir un contact.name (agenda) existente con notify/pushName
+  const incomingAddressName = cleanTextField(incoming?.name);
+  const nextName =
+    incomingAddressName && !isFallbackName(incomingId || '', incomingAddressName)
+      ? incomingAddressName
+      : base.name || null;
+
+  const incomingVerified = cleanTextField(incoming?.verifiedName);
+  const nextVerifiedName = incomingVerified || base.verifiedName || null;
+
+  const incomingNotify = cleanTextField(incoming?.notify);
+  const nextNotify = incomingNotify || base.notify || null;
+
+  return {
+    id: incomingId,
+    lid: incomingLid,
+    name: nextName,
+    verifiedName: nextVerifiedName,
+    notify: nextNotify,
+  };
+}
+
+function getContactRecord(rawChatId) {
+  if (!isSupportedChatId(rawChatId)) {
+    return null;
   }
-  if (existingName && !isFallbackName(chatId, existingName)) {
-    return existingName;
+  const canonical = canonicalizeChatId(rawChatId);
+  return (
+    (canonical ? contactsMap.get(canonical) : null) ||
+    contactsMap.get(rawChatId) ||
+    null
+  );
+}
+
+/**
+ * Jerarquía estricta de nombre a mostrar:
+ * 1. Grupo (@g.us): chat.subject o chat.name
+ * 2. contact.name (nombre guardado en agenda)
+ * 3. contact.verifiedName (cuenta de empresa verificada)
+ * 4. contact.notify / pushName (solo si no está guardado en agenda)
+ * 5. Número formateado limpio (+52 624...)
+ */
+export function resolveChatName(rawChatId, chatOverride = null) {
+  const chatId = canonicalizeChatId(rawChatId) || rawChatId;
+  if (!chatId) {
+    return '';
   }
-  return preferredName || contactName || existingName || fallbackNameFromJid(chatId);
+
+  const existingChat = chatsMap.get(chatId);
+  const contact = getContactRecord(chatId);
+
+  // 1. Grupos (@g.us)
+  if (chatId.endsWith('@g.us')) {
+    const groupTitle =
+      cleanTextField(chatOverride?.subject) ||
+      cleanTextField(chatOverride?.name) ||
+      cleanTextField(existingChat?.subject) ||
+      cleanTextField(existingChat?.name) ||
+      cleanTextField(contact?.name);
+    if (groupTitle && !isFallbackName(chatId, groupTitle)) {
+      return groupTitle;
+    }
+    return formatCleanNumber(chatId);
+  }
+
+  // 2. Nombre exacto en agenda (contact.name)
+  if (contact?.name && !isFallbackName(chatId, contact.name)) {
+    return contact.name;
+  }
+
+  // 3. Cuenta de empresa verificada (contact.verifiedName)
+  if (contact?.verifiedName && !isFallbackName(chatId, contact.verifiedName)) {
+    return contact.verifiedName;
+  }
+
+  // 4. notify / pushName (solo si no existe contact.name ni verifiedName)
+  const notifyName =
+    cleanTextField(contact?.notify) || cleanTextField(chatOverride?.notify);
+  if (notifyName && !isFallbackName(chatId, notifyName)) {
+    return notifyName;
+  }
+
+  // Si chatData trajo un nombre explícito no fallback (ej. de caché previo)
+  const overrideName = cleanTextField(chatOverride?.name);
+  if (overrideName && !isFallbackName(chatId, overrideName)) {
+    return overrideName;
+  }
+
+  // 5. Número formateado limpio (+52 XXX XXX XXXX)
+  return formatCleanNumber(chatId);
+}
+
+/**
+ * Re-resuelve el nombre de todos los chats cargados tras actualizar el diccionario de contactos.
+ */
+export function refreshAllChatNames() {
+  let updated = 0;
+  for (const [chatId, chat] of chatsMap.entries()) {
+    const nextName = resolveChatName(chatId, {
+      subject: chat.subject,
+      name: chat.name,
+    });
+    if (nextName && nextName !== chat.name) {
+      chat.name = nextName;
+      updated += 1;
+    }
+  }
+  return updated;
 }
 
 function sanitizeWAKey(rawKey) {
@@ -416,15 +583,31 @@ function getLatestStoredMessage(chatId) {
 }
 
 /**
- * Registra o actualiza nombres de contactos y unifica JIDs (@s.whatsapp.net <-> @lid).
+ * Registra o actualiza el diccionario de contactos indexado tanto por id (@s.whatsapp.net)
+ * como por lid (@lid), preservando siempre contact.name de agenda sobre notify/pushName.
  */
 export function upsertContacts(contacts = []) {
+  const touchedChatIds = new Set();
+
   for (const contact of contacts) {
-    const candidateIds = [
-      contact?.id,
-      contact?.phoneNumber,
-      contact?.lid,
-    ].filter((cid) => isSupportedChatId(cid));
+    if (!contact || typeof contact !== 'object') {
+      continue;
+    }
+
+    const rawId = isSupportedChatId(contact.id) ? contact.id : null;
+    const rawPhone = isSupportedChatId(contact.phoneNumber)
+      ? contact.phoneNumber
+      : null;
+    const rawLid = isSupportedChatId(contact.lid)
+      ? contact.lid
+      : rawId?.endsWith('@lid')
+        ? rawId
+        : null;
+
+    const candidateIds = [rawId, rawPhone, rawLid].filter(Boolean);
+    if (candidateIds.length === 0) {
+      continue;
+    }
 
     if (candidateIds.length >= 2) {
       for (let i = 1; i < candidateIds.length; i += 1) {
@@ -432,29 +615,45 @@ export function upsertContacts(contacts = []) {
       }
     }
 
-    const displayName =
-      contact?.name || contact?.notify || contact?.verifiedName || contact?.subject;
-    if (!displayName) {
-      continue;
+    const canonicalId =
+      canonicalizeChatId(rawPhone || rawId || rawLid) || candidateIds[0];
+
+    const existing =
+      contactsMap.get(canonicalId) ||
+      (rawLid ? contactsMap.get(rawLid) : null) ||
+      (rawId ? contactsMap.get(rawId) : null);
+
+    const merged = mergeContactRecords(existing, {
+      id: canonicalId,
+      lid: rawLid || existing?.lid || null,
+      name: contact.name,
+      verifiedName: contact.verifiedName,
+      notify: contact.notify,
+    });
+
+    contactsMap.set(canonicalId, merged);
+    if (merged.lid) {
+      contactsMap.set(merged.lid, merged);
     }
 
-    for (const rawId of candidateIds) {
-      const id = canonicalizeChatId(rawId);
-      if (!id) {
-        continue;
-      }
-
-      contactsMap.set(id, displayName);
-
-      const existingChat = chatsMap.get(id);
-      if (existingChat && isFallbackName(id, existingChat.name)) {
-        existingChat.name = displayName;
+    const existingChat = chatsMap.get(canonicalId);
+    if (existingChat) {
+      const nextName = resolveChatName(canonicalId, {
+        subject: existingChat.subject,
+        name: existingChat.name,
+      });
+      if (nextName !== existingChat.name) {
+        existingChat.name = nextName;
+        touchedChatIds.add(canonicalId);
       }
     }
   }
+
   if (contacts.length > 0) {
     scheduleCacheSave();
   }
+
+  return touchedChatIds.size;
 }
 
 /**
@@ -529,7 +728,21 @@ export function upsertChat(chatData) {
 
   const existing = chatsMap.get(id);
   const latestStored = getLatestStoredMessage(id);
-  const incomingName = chatData.name || chatData.subject || chatData.notify;
+  const isGroup = id.endsWith('@g.us');
+
+  const groupSubject = isGroup
+    ? cleanTextField(chatData.subject) ||
+      cleanTextField(chatData.name) ||
+      cleanTextField(existing?.subject)
+    : undefined;
+
+  // Para chats individuales, si chatData trae name de agenda/contacto, actualizar diccionario sin pisar agenda
+  if (!isGroup && (chatData.notify || (chatData.name && !isFallbackName(id, chatData.name)))) {
+    const existingContact = getContactRecord(id);
+    if (!existingContact?.name && chatData.notify) {
+      upsertContacts([{ id, notify: chatData.notify }]);
+    }
+  }
 
   const incomingTimestamp = Math.max(
     normalizeTimestamp(chatData.timestamp, { fallbackNow: false }),
@@ -550,7 +763,12 @@ export function upsertChat(chatData) {
 
   const updated = {
     id,
-    name: resolveChatName(id, incomingName, existing?.name),
+    ...(groupSubject ? { subject: groupSubject } : {}),
+    name: resolveChatName(id, {
+      subject: groupSubject,
+      name: isGroup ? groupSubject || chatData.name : chatData.name || existing?.name,
+      notify: chatData.notify,
+    }),
     lastMessage:
       typeof chatData.lastMessage === 'string' && chatData.lastMessage.length > 0
         ? chatData.lastMessage
@@ -712,14 +930,15 @@ export function addMessage(rawChatId, messageData, options = {}) {
     saveChatHistoryAnchor(chatId, cleanAnchorKey, normalizedMessage.timestamp);
   }
 
+  if (!fromMe && options.pushName && !chatId.endsWith('@g.us')) {
+    // Registra pushName únicamente como notify (nunca sobrescribe contact.name de agenda)
+    upsertContacts([{ id: chatId, notify: options.pushName }]);
+  }
+
   const updatedChat = upsertChat({
     id: chatId,
-    name:
-      !fromMe && options.pushName
-        ? existingChat?.name && !isFallbackName(chatId, existingChat.name)
-          ? existingChat.name
-          : options.pushName
-        : existingChat?.name,
+    subject: existingChat?.subject,
+    name: chatId.endsWith('@g.us') ? existingChat?.name : undefined,
     lastMessage: formatMessagePreview(latestMessage),
     timestamp: latestMessage.timestamp,
     unreadCount: shouldIncrementUnread
@@ -1235,11 +1454,18 @@ export function flushSessionCacheSync(filePath = activeCacheFile) {
       }
     }
 
+    const uniqueContacts = new Map();
+    for (const contact of contactsMap.values()) {
+      if (contact?.id) {
+        uniqueContacts.set(contact.id, contact);
+      }
+    }
+
     const payload = {
-      version: 1,
+      version: 2,
       savedAt: Date.now(),
       chats: Array.from(chatsMap.values()),
-      contacts: Array.from(contactsMap.entries()),
+      contacts: Array.from(uniqueContacts.values()),
       jidAliases: Array.from(jidAliasMap.entries()),
       chatAnchors: Array.from(chatAnchorsMap.entries()),
       messages: serializedMessages,
@@ -1281,11 +1507,21 @@ export function loadSessionCache(filePath = DEFAULT_CACHE_FILE) {
     }
 
     if (Array.isArray(data?.contacts)) {
-      for (const [id, name] of data.contacts) {
-        const canonical = canonicalizeChatId(id);
-        if (canonical && typeof name === 'string' && name) {
-          contactsMap.set(canonical, name);
+      const normalizedContacts = [];
+      for (const entry of data.contacts) {
+        if (Array.isArray(entry)) {
+          const [id, value] = entry;
+          if (typeof value === 'string' && value) {
+            normalizedContacts.push({ id, name: value });
+          } else if (value && typeof value === 'object') {
+            normalizedContacts.push({ id, ...value });
+          }
+        } else if (entry && typeof entry === 'object' && entry.id) {
+          normalizedContacts.push(entry);
         }
+      }
+      if (normalizedContacts.length > 0) {
+        upsertContacts(normalizedContacts);
       }
     }
 
@@ -1351,6 +1587,7 @@ export function loadSessionCache(filePath = DEFAULT_CACHE_FILE) {
       }
     }
 
+    refreshAllChatNames();
     cacheDirty = false;
     return {
       loaded: true,

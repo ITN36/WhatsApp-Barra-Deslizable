@@ -32,6 +32,7 @@ import {
   loadSessionCache,
   mapWAStatusToAck,
   markChatAsRead,
+  refreshAllChatNames,
   registerJidAlias,
   sanitizeMessageForClient,
   saveChatHistoryAnchor,
@@ -1505,8 +1506,17 @@ async function startWhatsApp() {
         `[SYNC] Lote recibido -> chats: ${chats.length}, contacts: ${contacts.length}, messages: ${messages.length}, syncType: ${syncType ?? 'desconocido'}, isLatest: ${Boolean(isLatest)}`
       );
 
-      // Acumulativo: nunca sobrescribe chats o mensajes de lotes previos
-      upsertContacts(contacts);
+      // Acumulativo: nunca sobrescribe chats, contactos de agenda o mensajes de lotes previos
+      upsertContacts(
+        contacts.map((c) => ({
+          id: c?.id,
+          lid: c?.lid,
+          phoneNumber: c?.phoneNumber,
+          name: c?.name,
+          notify: c?.notify,
+          verifiedName: c?.verifiedName,
+        }))
+      );
 
       const normalizedChats = chats.map((chat) => ({
         ...chat,
@@ -1516,6 +1526,7 @@ async function startWhatsApp() {
         ),
       }));
       upsertChats(normalizedChats);
+      refreshAllChatNames();
 
       // Extrae también mensajes embebidos dentro de cada objeto chat si vienen en el lote
       const embeddedMessages = [];
@@ -1592,7 +1603,17 @@ async function startWhatsApp() {
       return;
     }
 
-    upsertContacts(contacts);
+    upsertContacts(
+      contacts.map((c) => ({
+        id: c?.id,
+        lid: c?.lid,
+        phoneNumber: c?.phoneNumber,
+        name: c?.name,
+        notify: c?.notify,
+        verifiedName: c?.verifiedName,
+      }))
+    );
+    refreshAllChatNames();
     emitChatsUpdate();
   });
 
@@ -1601,7 +1622,17 @@ async function startWhatsApp() {
       return;
     }
 
-    upsertContacts(contacts);
+    upsertContacts(
+      contacts.map((c) => ({
+        id: c?.id,
+        lid: c?.lid,
+        phoneNumber: c?.phoneNumber,
+        name: c?.name,
+        notify: c?.notify,
+        verifiedName: c?.verifiedName,
+      }))
+    );
+    refreshAllChatNames();
     emitChatsUpdate();
   });
 
@@ -1707,10 +1738,10 @@ async function startWhatsApp() {
           }
           const groupEntries = Object.values(groups).map((group) => ({
             id: group.id,
+            subject: group.subject,
             name: group.subject,
           }));
           if (groupEntries.length > 0) {
-            upsertContacts(groupEntries);
             upsertChats(groupEntries);
             emitChatsInit();
           }
