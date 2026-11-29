@@ -908,6 +908,54 @@ body {
   cursor: wait;
 }
 
+.media-retry-btn[hidden] {
+  display: none;
+}
+
+/* Indicador sutil de carga multimedia en segundo plano */
+.media-placeholder.is-loading {
+  position: relative;
+  overflow: hidden;
+}
+
+.media-placeholder.is-loading::after,
+.media-pending > .message-image::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    100deg,
+    transparent 20%,
+    rgba(255, 255, 255, 0.09) 50%,
+    transparent 80%
+  );
+  transform: translateX(-100%);
+  animation: media-shimmer 1.3s ease-in-out infinite;
+  pointer-events: none;
+}
+
+.media-pending .message-image,
+.media-pending.album-cell .message-image {
+  opacity: 0.82;
+  animation: media-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes media-shimmer {
+  to {
+    transform: translateX(100%);
+  }
+}
+
+@keyframes media-pulse {
+  0%,
+  100% {
+    opacity: 0.82;
+  }
+  50% {
+    opacity: 0.55;
+  }
+}
+
 .message-bubble.has-media .message-text {
   padding: 0.15rem 0.35rem 0;
 }

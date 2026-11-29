@@ -939,6 +939,85 @@ async function hydrateMediaBatch(chatId, messagesBatch = [], { forceRetry = fals
   return hydrated.map((msg) => sanitizeMessageForClient(msg, chatId));
 }
 
+const mediaHydrationInFlight = new Set();
+
+/**
+ * Serializa de inmediato un lote de mensajes (texto, metadatos, miniaturas y medios ya cacheados)
+ * sin esperar ninguna descarga; marca `mediaPending` en medios que se hidratarán en segundo plano.
+ */
+function serializeBatchTextFirst(chatId, messagesBatch = []) {
+  return messagesBatch.map((msg) => {
+    const clean = sanitizeMessageForClient(msg, chatId);
+    const isMedia = msg?.type === 'image' || msg?.type === 'audio';
+    const needsDownload =
+      isMedia &&
+      Boolean(msg.rawMsg) &&
+      !msg.mediaExpired &&
+      (msg.type === 'image' ? !msg.mediaUrl || Boolean(msg.isThumbnail) : !msg.mediaUrl);
+    return needsDownload ? { ...clean, mediaPending: true } : clean;
+  });
+}
+
+/**
+ * Dispara hidratación multimedia en segundo plano (sin await bloqueante).
+ * Cada medio resuelto se emite con 'message:media-updated' conforme termina.
+ */
+function hydrateMediaInBackground(chatId, messagesBatch = []) {
+  const candidates = messagesBatch.filter((msg) => {
+    if (!msg?.id || !msg.rawMsg) {
+      return false;
+    }
+    if (msg.type !== 'image' && msg.type !== 'audio') {
+      return false;
+    }
+    if (mediaHydrationInFlight.has(`${chatId}:${msg.id}`)) {
+      return false;
+    }
+    return true;
+  });
+
+  if (candidates.length === 0) {
+    return;
+  }
+
+  for (const msg of candidates) {
+    mediaHydrationInFlight.add(`${chatId}:${msg.id}`);
+  }
+
+  hydrateMediaBatch(chatId, candidates)
+    .then((results) => {
+      // Notifica los medios que no pudieron resolverse para detener el indicador de carga
+      for (const item of results || []) {
+        if (!item?.id) {
+          continue;
+        }
+        const unresolved =
+          item.type === 'image'
+            ? !item.mediaUrl || Boolean(item.isThumbnail)
+            : !item.mediaUrl;
+        if (unresolved) {
+          io.emit('message:media-updated', {
+            ok: false,
+            chatId,
+            messageId: item.id,
+            type: item.type,
+            mediaUrl: null,
+            mediaExpired: Boolean(item.mediaExpired),
+            canRetry: item.canRetry !== undefined ? Boolean(item.canRetry) : !item.mediaExpired,
+          });
+        }
+      }
+    })
+    .catch((error) => {
+      console.warn('[MEDIA WARN] Hidratación en segundo plano falló:', error?.message || error);
+    })
+    .finally(() => {
+      for (const msg of candidates) {
+        mediaHydrationInFlight.delete(`${chatId}:${msg.id}`);
+      }
+    });
+}
+
 async function requestOnDemandChatHistory(chatId) {
   if (!activeSocket || !sessionState.connected) {
     return {
@@ -1014,14 +1093,15 @@ async function emitOpenChatHistories(filterChatIds = null) {
     const page = getChatMessagesPage(openChatId, 0, MESSAGES_PAGE_SIZE, {
       includeRaw: true,
     });
-    const hydratedMessages = await hydrateMediaBatch(page.chatId, page.messages);
+    const textFirstMessages = serializeBatchTextFirst(page.chatId, page.messages);
     connectedSocket.emit('chat:history', {
       chatId: page.chatId,
-      messages: hydratedMessages,
+      messages: textFirstMessages,
       totalMessages: page.totalMessages,
       hasMore: page.hasMore,
       isLiveRefresh: true,
     });
+    hydrateMediaInBackground(page.chatId, page.messages);
   }
 }
 
@@ -1320,21 +1400,25 @@ io.on('connection', (socket) => {
     const page = getChatMessagesPage(chatId, 0, MESSAGES_PAGE_SIZE, {
       includeRaw: true,
     });
-    const hydratedMessages = await hydrateMediaBatch(page.chatId, page.messages);
+    const textFirstMessages = serializeBatchTextFirst(page.chatId, page.messages);
 
     let syncing = false;
-    if (hydratedMessages.length === 0) {
+    if (textFirstMessages.length === 0) {
       const syncResult = await requestOnDemandChatHistory(page.chatId);
       syncing = syncResult.requested;
     }
 
+    // 1) Emite al instante texto, metadatos, miniaturas y medios ya cacheados
     socket.emit('chat:history', {
       chatId: page.chatId,
-      messages: hydratedMessages,
+      messages: textFirstMessages,
       totalMessages: page.totalMessages,
       hasMore: page.hasMore,
       syncing,
     });
+
+    // 2) Hidrata multimedia faltante en segundo plano (sin bloquear la lectura)
+    hydrateMediaInBackground(page.chatId, page.messages);
 
     if (chat && (hadUnread || readKeys.length > 0)) {
       emitChatsUpdate();
@@ -1365,14 +1449,14 @@ io.on('connection', (socket) => {
       includeRaw: true,
     });
     if (page.messages.length > 0) {
-      const hydratedMessages = await hydrateMediaBatch(page.chatId, page.messages);
       socket.emit('chat:history', {
         chatId: page.chatId,
-        messages: hydratedMessages,
+        messages: serializeBatchTextFirst(page.chatId, page.messages),
         totalMessages: page.totalMessages,
         hasMore: page.hasMore,
         isLiveRefresh: true,
       });
+      hydrateMediaInBackground(page.chatId, page.messages);
       respond({
         chatId: page.chatId,
         requested: false,
@@ -1396,16 +1480,17 @@ io.on('connection', (socket) => {
     const page = getChatMessagesPage(rawChatId, offset, limit, {
       includeRaw: true,
     });
-    const hydratedMessages = await hydrateMediaBatch(page.chatId, page.messages);
     const response = {
       ...page,
-      messages: hydratedMessages,
+      messages: serializeBatchTextFirst(page.chatId, page.messages),
     };
 
     socket.emit('chat:more-messages', response);
     if (typeof ack === 'function') {
       ack(response);
     }
+
+    hydrateMediaInBackground(page.chatId, page.messages);
   });
 
   socket.on('media:retry', async (payload, ack) => {

@@ -927,7 +927,15 @@ function createMediaPlaceholderElement(msg, { compact = false } = {}) {
 
   const statusText = document.createElement('span');
   statusText.className = 'media-placeholder-text';
-  if (isExpired) {
+  const isPending = Boolean(msg?.mediaPending) && !isExpired;
+  if (isPending) {
+    placeholder.classList.add('is-loading');
+    statusText.textContent = compact
+      ? 'Cargando…'
+      : isAudio
+        ? 'Cargando audio…'
+        : 'Cargando imagen…';
+  } else if (isExpired) {
     statusText.textContent = compact
       ? '⚠️ Expirado'
       : 'Archivo expirado en WhatsApp';
@@ -945,6 +953,7 @@ function createMediaPlaceholderElement(msg, { compact = false } = {}) {
     const retryBtn = document.createElement('button');
     retryBtn.type = 'button';
     retryBtn.className = 'media-retry-btn';
+    retryBtn.hidden = isPending;
     retryBtn.textContent = isAudio
       ? '🔄 Cargar audio'
       : compact
@@ -1100,6 +1109,9 @@ function renderAlbumBubble(album) {
     }
 
     const itemCaption = getRealCaption(item.text);
+    if (item.mediaPending) {
+      cell.classList.add('media-pending');
+    }
 
     if (isSafeImageDataUrl(item.mediaUrl)) {
       cell.appendChild(
@@ -1197,6 +1209,9 @@ function renderMessageBubble(msg) {
   }
 
   const senderHeader = createMessageSenderElement(msg);
+  if (msg.mediaPending) {
+    bubble.classList.add('media-pending');
+  }
   if (senderHeader) {
     bubble.appendChild(senderHeader);
   }
@@ -2958,6 +2973,10 @@ socket.on(
       ? isSafeAudioDataUrl(mediaUrl)
       : isSafeImageDataUrl(mediaUrl);
 
+    if (storedMsg) {
+      storedMsg.mediaPending = false;
+    }
+
     if (storedMsg && ok !== false && validMediaUrl) {
       storedMsg.mediaUrl = mediaUrl;
       if (mimetype) {
@@ -2972,6 +2991,12 @@ socket.on(
     const host = isAlbumCell
       ? targetNode
       : targetNode?.querySelector('.message-bubble') || null;
+
+    if (host) {
+      // Cualquier resultado (éxito o fallo) detiene el indicador de carga
+      host.classList.remove('media-pending');
+      host.querySelector('.media-placeholder')?.classList.remove('is-loading');
+    }
 
     if (ok !== false && validMediaUrl) {
       if (host) {
@@ -3061,6 +3086,7 @@ socket.on(
       }
 
       if (retryBtn) {
+        retryBtn.hidden = false;
         retryBtn.disabled = false;
         retryBtn.textContent = isAudioMedia
           ? '🔄 Cargar audio'
