@@ -634,19 +634,31 @@ function parseIncomingAudioPayload(
       : 'audio/ogg; codecs=opus';
   let rawBase64 = base64Data.trim();
 
-  const dataUrlMatch = rawBase64.match(
-    /^data:(audio\/[a-zA-Z0-9.+_-]+(?:\s*;\s*codecs=[^;,]+)?);base64,(.+)$/s
-  );
-  if (dataUrlMatch) {
-    mimetype = dataUrlMatch[1].trim();
-    rawBase64 = dataUrlMatch[2];
+  if (rawBase64.startsWith('data:')) {
+    const commaIndex = rawBase64.indexOf(',');
+    if (commaIndex === -1) {
+      return null;
+    }
+    const header = rawBase64.slice(5, commaIndex).trim();
+    const body = rawBase64.slice(commaIndex + 1).trim();
+    const base64MarkerMatch = header.match(/;\s*base64\s*$/i);
+    if (!base64MarkerMatch) {
+      return null;
+    }
+    const extractedMime = header.slice(0, base64MarkerMatch.index).trim();
+    if (!extractedMime.toLowerCase().startsWith('audio/')) {
+      return null;
+    }
+    mimetype = extractedMime;
+    rawBase64 = body;
   }
 
-  if (!mimetype.startsWith('audio/')) {
+  const compactBase64 = rawBase64.replace(/\s+/g, '');
+  if (!compactBase64) {
     return null;
   }
 
-  const buffer = Buffer.from(rawBase64, 'base64');
+  const buffer = Buffer.from(compactBase64, 'base64');
   if (buffer.length === 0 || buffer.length > MAX_AUDIO_BYTES) {
     return null;
   }
@@ -1464,6 +1476,14 @@ async function handleIncomingWAMessages(
         message: result.message,
         chat: result.chat,
       });
+    } else if (emitRealtime && result.updated && result.message?.id) {
+      io.emit('message:ack', {
+        ok: result.message.status !== 'error',
+        chatId,
+        messageId: result.message.id,
+        status: result.message.status || 'sent',
+        message: result.message,
+      });
     }
   }
 
@@ -1916,7 +1936,7 @@ io.on('connection', (socket) => {
 
   socket.on('message:send-audio', async (payload, ack) => {
     const chatId = typeof payload?.chatId === 'string' ? payload.chatId.trim() : '';
-    const seconds = Math.max(0, Math.round(Number(payload?.seconds) || 0));
+    const seconds = Math.max(1, Math.round(Number(payload?.seconds) || 1));
     const clientTempId =
       typeof payload?.clientTempId === 'string' ? payload.clientTempId : null;
 
@@ -1929,46 +1949,60 @@ io.on('connection', (socket) => {
     };
 
     if (!chatId) {
+      const reason = 'Se requiere chatId válido para enviar la nota de voz.';
+      console.error(`[AUDIO ERROR] chat=${chatId || '(vacío)'} motivo=${reason}`);
       respond({
         ok: false,
         clientTempId,
         chatId,
         status: 'error',
-        error: 'Se requiere chatId válido para enviar la nota de voz.',
+        error: reason,
       });
       return;
     }
 
     if (!activeSocket || !sessionState.connected) {
+      const reason = 'WhatsApp no está conectado actualmente.';
+      console.error(`[AUDIO ERROR] chat=${chatId} motivo=${reason}`);
       respond({
         ok: false,
         clientTempId,
         chatId,
         status: 'error',
-        error: 'WhatsApp no está conectado actualmente.',
+        error: reason,
       });
       return;
     }
 
     const parsed = parseIncomingAudioPayload(payload?.base64Data, payload?.mimetype);
     if (!parsed) {
+      const reason = 'Audio inválido o supera el tamaño máximo permitido (16 MB).';
+      console.error(`[AUDIO ERROR] chat=${chatId} motivo=${reason}`);
       respond({
         ok: false,
         clientTempId,
         chatId,
         status: 'error',
-        error: 'Audio inválido o supera el tamaño máximo permitido (16 MB).',
+        error: reason,
       });
       return;
     }
 
+    console.log(
+      `[AUDIO SEND] chat=${chatId} bytes=${parsed.buffer.length} mime=${parsed.mimetype}`
+    );
+
     try {
       const sentMsg = await activeSocket.sendMessage(chatId, {
         audio: parsed.buffer,
-        mimetype: parsed.mimetype || 'audio/ogg; codecs=opus',
+        mimetype: 'audio/ogg; codecs=opus',
         ptt: true,
-        ...(seconds > 0 ? { seconds } : {}),
+        seconds: Math.max(1, Math.round(seconds || 1)),
       });
+
+      const realMessageId =
+        sentMsg?.key?.id ||
+        `local-audio-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
       if (sentMsg?.key?.id) {
         saveRawMessage(
@@ -1976,7 +2010,7 @@ io.on('connection', (socket) => {
           sentMsg.key.id,
           sentMsg.message || {
             audioMessage: {
-              mimetype: parsed.mimetype,
+              mimetype: 'audio/ogg; codecs=opus',
               seconds,
               ptt: true,
             },
@@ -1984,12 +2018,12 @@ io.on('connection', (socket) => {
         );
       }
 
-      const audioUrlLight = (sentMsg?.key?.id
-        ? saveMediaToCache(sentMsg.key.id, parsed.buffer, parsed.mimetype)
-        : null) || parsed.mediaUrl;
+      const audioUrlLight =
+        saveMediaToCache(realMessageId, parsed.buffer, parsed.mimetype) ||
+        parsed.mediaUrl;
 
       const saved = addMessage(chatId, {
-        id: sentMsg?.key?.id,
+        id: realMessageId,
         fromMe: true,
         type: 'audio',
         text: '',
@@ -2001,33 +2035,38 @@ io.on('connection', (socket) => {
         status: 'sent',
       });
 
+      const resolvedId = saved.message?.id || realMessageId;
+      console.log(`[AUDIO OK] id=${resolvedId} chat=${chatId}`);
+
       const confirmation = {
         ok: true,
         clientTempId,
         chatId,
-        messageId: saved.message?.id ?? null,
+        messageId: resolvedId,
         status: 'sent',
         message: saved.message,
         chat: saved.chat,
       };
       respond(confirmation);
 
-      if (saved.added) {
+      if (saved.added || saved.updated) {
         io.emit('message:new', {
           chatId,
           message: saved.message,
           chat: saved.chat,
+          clientTempId,
         });
       }
       emitChatsUpdate();
     } catch (error) {
-      console.error('[WhatsApp] Error al enviar nota de voz:', error.message);
+      const reason = error?.message || 'No se pudo enviar la nota de voz.';
+      console.error(`[AUDIO ERROR] chat=${chatId} motivo=${reason}`);
       respond({
         ok: false,
         clientTempId,
         chatId,
         status: 'error',
-        error: error.message || 'No se pudo enviar la nota de voz.',
+        error: reason,
       });
     }
   });
@@ -2475,13 +2514,13 @@ async function connectWhatsAppSocket() {
       return;
     }
 
-    const { touchedChatIds } = await handleIncomingWAMessages(messages, {
+    const { hasChanges, touchedChatIds } = await handleIncomingWAMessages(messages, {
       emitRealtime: true,
       incrementUnread: type === 'notify',
       downloadImages: type === 'notify',
     });
 
-    if (touchedChatIds.size > 0) {
+    if (hasChanges && touchedChatIds.size > 0) {
       await emitOpenChatHistories(touchedChatIds);
     }
   });
