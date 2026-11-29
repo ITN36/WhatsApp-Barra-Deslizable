@@ -28,6 +28,24 @@ export const DEFAULT_CACHE_FILE = path.join(__dirname, 'session_cache.json');
 export const MEDIA_CACHE_DIR = path.join(__dirname, 'media_cache');
 export const MEDIA_CACHE_URL_PREFIX = '/media-cache/';
 
+const ACK_RANK = {
+  error: 0,
+  pending: 1,
+  sent: 2,
+  delivered: 3,
+  read: 4,
+};
+
+function canAdvanceAck(currentStatus, nextStatus) {
+  if (!nextStatus || !(nextStatus in ACK_RANK)) {
+    return false;
+  }
+  if (!currentStatus || !(currentStatus in ACK_RANK)) {
+    return true;
+  }
+  return ACK_RANK[nextStatus] > ACK_RANK[currentStatus];
+}
+
 const MEDIA_EXTENSIONS = {
   'image/jpeg': 'jpg',
   'image/jpg': 'jpg',
@@ -1405,7 +1423,11 @@ export function addMessage(rawChatId, messageData, options = {}) {
   const duplicate = list.find((item) => item.id === normalizedMessage.id);
   if (duplicate) {
     let updatedExisting = false;
-    if (resolvedStatus && duplicate.status !== resolvedStatus) {
+    if (
+      resolvedStatus &&
+      duplicate.status !== resolvedStatus &&
+      canAdvanceAck(duplicate.status, resolvedStatus)
+    ) {
       duplicate.status = resolvedStatus;
       updatedExisting = true;
     }
@@ -1685,6 +1707,10 @@ export function updateMessageStatus(rawChatId, messageId, status) {
   const target = list.find((msg) => msg.id === messageId);
   if (!target) {
     return null;
+  }
+
+  if (!canAdvanceAck(target.status, status)) {
+    return sanitizeMessageForClient(target, chatId);
   }
 
   target.status = status;

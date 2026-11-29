@@ -1722,12 +1722,34 @@ function settlePendingSend(clientTempId) {
   }
 }
 
+const ACK_RANK = {
+  error: 0,
+  pending: 1,
+  sent: 2,
+  delivered: 3,
+  read: 4,
+};
+
+function resolveMonotonicAckStatus(currentStatus, nextStatus) {
+  if (!nextStatus || !(nextStatus in ACK_RANK)) {
+    return currentStatus || 'sent';
+  }
+  if (!currentStatus || !(currentStatus in ACK_RANK)) {
+    return nextStatus;
+  }
+  return ACK_RANK[nextStatus] >= ACK_RANK[currentStatus]
+    ? nextStatus
+    : currentStatus;
+}
+
 function updateRenderedMessageAck(
   targetId,
   realMessageId,
   status,
   { errorMessage = null, mediaUrl = null, mimetype = null } = {}
 ) {
+  let effectiveStatus = status;
+
   if (targetId && realMessageId && targetId !== realMessageId) {
     const tempRow = findMessageRowByIds([targetId]);
     const existingRealRow = findMessageRowByIds([realMessageId]);
@@ -1737,11 +1759,12 @@ function updateRenderedMessageAck(
 
     const tempMsg = state.activeMessages.find((m) => m.id === targetId);
     if (tempMsg) {
+      effectiveStatus = resolveMonotonicAckStatus(tempMsg.status, status);
       state.activeMessages = state.activeMessages.filter(
         (m) => m.id !== realMessageId || m === tempMsg
       );
       tempMsg.id = realMessageId;
-      tempMsg.status = status;
+      tempMsg.status = effectiveStatus;
       if (mediaUrl) {
         tempMsg.mediaUrl = mediaUrl;
       }
@@ -1762,7 +1785,8 @@ function updateRenderedMessageAck(
       (m) => m.id === (realMessageId || targetId)
     );
     if (targetMsg) {
-      targetMsg.status = status;
+      effectiveStatus = resolveMonotonicAckStatus(targetMsg.status, status);
+      targetMsg.status = effectiveStatus;
       if (mediaUrl) {
         targetMsg.mediaUrl = mediaUrl;
       }
@@ -1799,7 +1823,7 @@ function updateRenderedMessageAck(
 
   const ackEl = row.querySelector('.message-ack');
   if (ackEl) {
-    const ack = getAckDescriptor(status, errorMessage);
+    const ack = getAckDescriptor(effectiveStatus, errorMessage);
     ackEl.className = `message-ack ${ack.className}`;
     ackEl.textContent = ack.symbol;
     ackEl.title = ack.title;
