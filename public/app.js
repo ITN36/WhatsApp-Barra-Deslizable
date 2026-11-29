@@ -152,6 +152,15 @@ function isSafeAudioDataUrl(value) {
   );
 }
 
+function isSafeVideoDataUrl(value) {
+  return (
+    typeof value === 'string' &&
+    (value.startsWith('data:video/') ||
+      (isLocalMediaCacheUrl(value) &&
+        /\.(mp4|webm|mov|3gp|mkv|bin)$/i.test(value)))
+  );
+}
+
 function formatDuration(totalSeconds = 0) {
   const safeSeconds = Math.max(0, Math.floor(Number(totalSeconds) || 0));
   const mins = Math.floor(safeSeconds / 60);
@@ -1020,6 +1029,90 @@ function createAudioPlayerElement(msg) {
   return wrap;
 }
 
+function createVideoPlayerElement(msg) {
+  const videoEl = document.createElement('video');
+  videoEl.className = 'message-video';
+  videoEl.controls = true;
+  videoEl.playsInline = true;
+  videoEl.setAttribute('playsinline', '');
+  videoEl.preload = 'metadata';
+  if (msg?.gifPlayback) {
+    videoEl.autoplay = true;
+    videoEl.loop = true;
+    videoEl.muted = true;
+    videoEl.setAttribute('autoplay', '');
+    videoEl.setAttribute('loop', '');
+    videoEl.setAttribute('muted', '');
+  }
+  videoEl.src = msg.mediaUrl;
+  return videoEl;
+}
+
+function formatVideoLoadButtonLabel(msg) {
+  const durationLabel =
+    Number(msg?.seconds) > 0 ? ` · ${formatDuration(msg.seconds)}` : '';
+  return `▶ Cargar video${durationLabel}`;
+}
+
+function createVideoPlaceholderElement(msg) {
+  const isExpired = Boolean(msg?.mediaExpired);
+  const wrap = document.createElement('div');
+  wrap.className = 'message-video-placeholder media-placeholder';
+
+  if (isSafeImageDataUrl(msg?.thumbnailUrl)) {
+    const thumbImg = document.createElement('img');
+    thumbImg.className = 'message-video-thumb';
+    thumbImg.src = msg.thumbnailUrl;
+    thumbImg.alt = 'Vista previa de video';
+    thumbImg.loading = 'lazy';
+    wrap.appendChild(thumbImg);
+  }
+
+  const overlay = document.createElement('div');
+  overlay.className = 'message-video-overlay';
+
+  if (isExpired) {
+    const statusText = document.createElement('span');
+    statusText.className = 'media-placeholder-text';
+    statusText.textContent = 'Archivo expirado en WhatsApp';
+    overlay.appendChild(statusText);
+  } else {
+    const downloadBtn = document.createElement('button');
+    downloadBtn.type = 'button';
+    downloadBtn.className = 'media-retry-btn video-download-btn';
+    downloadBtn.textContent = formatVideoLoadButtonLabel(msg);
+    downloadBtn.addEventListener('click', (event) => {
+      event.stopPropagation();
+      if (!state.selectedChatId || !msg?.id) {
+        return;
+      }
+      wrap.classList.add('is-loading');
+      downloadBtn.disabled = true;
+      downloadBtn.textContent = 'Descargando...';
+      socket.emit('media:retry', {
+        chatId: state.selectedChatId,
+        messageId: msg.id,
+      });
+    });
+    overlay.appendChild(downloadBtn);
+
+    const statusText = document.createElement('span');
+    statusText.className = 'media-placeholder-text video-placeholder-status';
+    statusText.hidden = true;
+    overlay.appendChild(statusText);
+  }
+
+  if (Number(msg?.seconds) > 0) {
+    const durationBadge = document.createElement('span');
+    durationBadge.className = 'video-duration-badge';
+    durationBadge.textContent = formatDuration(msg.seconds);
+    wrap.appendChild(durationBadge);
+  }
+
+  wrap.appendChild(overlay);
+  return wrap;
+}
+
 function formatJidFallback(rawJid) {
   const safe = toSafeText(rawJid).trim();
   if (!safe) {
@@ -1263,6 +1356,21 @@ function renderMessageBubble(msg) {
       bubble.appendChild(createAudioPlayerElement(msg));
     } else {
       bubble.appendChild(createMediaPlaceholderElement(msg));
+    }
+  } else if (msg.type === 'video') {
+    const realCaption = getRealCaption(safeText);
+    bubble.classList.add('has-video', 'has-media');
+    if (isSafeVideoDataUrl(msg.mediaUrl)) {
+      bubble.appendChild(createVideoPlayerElement(msg));
+    } else {
+      bubble.appendChild(createVideoPlaceholderElement(msg));
+    }
+
+    if (realCaption) {
+      const textEl = document.createElement('p');
+      textEl.className = 'message-text';
+      textEl.textContent = realCaption;
+      bubble.appendChild(textEl);
     }
   } else {
     const textEl = document.createElement('p');
@@ -2981,13 +3089,20 @@ socket.on(
     }
 
     const storedMsg = state.activeMessages.find((m) => m.id === messageId);
+    const isVideoMedia =
+      type === 'video' ||
+      storedMsg?.type === 'video' ||
+      isSafeVideoDataUrl(mediaUrl);
     const isAudioMedia =
-      type === 'audio' ||
-      storedMsg?.type === 'audio' ||
-      isSafeAudioDataUrl(mediaUrl);
-    const validMediaUrl = isAudioMedia
-      ? isSafeAudioDataUrl(mediaUrl)
-      : isSafeImageDataUrl(mediaUrl);
+      !isVideoMedia &&
+      (type === 'audio' ||
+        storedMsg?.type === 'audio' ||
+        isSafeAudioDataUrl(mediaUrl));
+    const validMediaUrl = isVideoMedia
+      ? isSafeVideoDataUrl(mediaUrl)
+      : isAudioMedia
+        ? isSafeAudioDataUrl(mediaUrl)
+        : isSafeImageDataUrl(mediaUrl);
 
     if (storedMsg) {
       storedMsg.mediaPending = false;
@@ -2998,7 +3113,8 @@ socket.on(
       if (mimetype) {
         storedMsg.mimetype = mimetype;
       }
-      storedMsg.isThumbnail = isAudioMedia ? false : Boolean(isThumbnail);
+      storedMsg.isThumbnail =
+        isAudioMedia || isVideoMedia ? false : Boolean(isThumbnail);
       storedMsg.mediaExpired = false;
     }
 
@@ -3017,6 +3133,29 @@ socket.on(
     if (ok !== false && validMediaUrl) {
       if (host) {
         const placeholder = host.querySelector('.media-placeholder');
+
+        if (isVideoMedia) {
+          host.classList.add('has-video', 'has-media');
+          const videoNode = createVideoPlayerElement({
+            ...(storedMsg || { id: messageId, gifPlayback: false }),
+            mediaUrl,
+            mimetype: mimetype || storedMsg?.mimetype,
+          });
+          const existingVideo = host.querySelector('video.message-video');
+          if (existingVideo) {
+            existingVideo.replaceWith(videoNode);
+          } else if (placeholder) {
+            placeholder.replaceWith(videoNode);
+          } else {
+            const senderHeader = host.querySelector('.message-sender');
+            if (senderHeader) {
+              senderHeader.after(videoNode);
+            } else {
+              host.prepend(videoNode);
+            }
+          }
+          return;
+        }
 
         if (isAudioMedia) {
           host.classList.add('has-audio', 'has-media');
@@ -3094,6 +3233,7 @@ socket.on(
           retryBtn.remove();
         }
         if (statusEl) {
+          statusEl.hidden = false;
           statusEl.textContent = isAlbumCell
             ? '⚠️ Expirado'
             : 'Archivo expirado en WhatsApp';
@@ -3104,13 +3244,16 @@ socket.on(
       if (retryBtn) {
         retryBtn.hidden = false;
         retryBtn.disabled = false;
-        retryBtn.textContent = isAudioMedia
-          ? '🔄 Cargar audio'
-          : isAlbumCell
-            ? '🔄 Cargar'
-            : '🔄 Cargar imagen';
+        retryBtn.textContent = isVideoMedia
+          ? formatVideoLoadButtonLabel(storedMsg)
+          : isAudioMedia
+            ? '🔄 Cargar audio'
+            : isAlbumCell
+              ? '🔄 Cargar'
+              : '🔄 Cargar imagen';
       }
       if (statusEl) {
+        statusEl.hidden = false;
         statusEl.textContent = isAlbumCell
           ? '⚠️ Reintentar'
           : '⚠️ No se pudo descargar. Reintenta de nuevo';
