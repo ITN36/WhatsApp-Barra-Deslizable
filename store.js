@@ -571,6 +571,9 @@ function formatMessagePreview(message) {
     const caption = typeof message.text === 'string' ? message.text.trim() : '';
     return caption ? `📷 ${caption}` : '📷 Imagen';
   }
+  if (message.type === 'audio') {
+    return message.ptt ? '🎤 Nota de voz' : '🎵 Audio';
+  }
   return message.text || '';
 }
 
@@ -808,7 +811,7 @@ export function sanitizeMessageForClient(message) {
 }
 
 /**
- * Agrega un mensaje normalizado (texto o imagen, con soporte de carga diferida via rawMsg)
+ * Agrega un mensaje normalizado (texto, imagen o audio, con soporte de carga diferida via rawMsg)
  * al historial del chat (máximo 200 recientes) y reordena la actividad.
  */
 export function addMessage(rawChatId, messageData, options = {}) {
@@ -817,29 +820,41 @@ export function addMessage(rawChatId, messageData, options = {}) {
     return { added: false, message: null, chat: null };
   }
 
-  const type = messageData?.type === 'image' ? 'image' : 'text';
+  const type =
+    messageData?.type === 'image'
+      ? 'image'
+      : messageData?.type === 'audio'
+        ? 'audio'
+        : 'text';
+  const isMedia = type === 'image' || type === 'audio';
   const text = typeof messageData?.text === 'string' ? messageData.text : '';
   const mediaUrl =
-    type === 'image' && typeof messageData?.mediaUrl === 'string'
+    isMedia && typeof messageData?.mediaUrl === 'string'
       ? messageData.mediaUrl
       : null;
   const mimetype =
-    type === 'image' && typeof messageData?.mimetype === 'string'
+    isMedia && typeof messageData?.mimetype === 'string'
       ? messageData.mimetype
       : type === 'image'
         ? 'image/jpeg'
-        : null;
+        : type === 'audio'
+          ? 'audio/ogg; codecs=opus'
+          : null;
+  const seconds =
+    type === 'audio'
+      ? Math.max(0, Math.round(Number(messageData?.seconds) || 0))
+      : 0;
+  const ptt = type === 'audio' ? Boolean(messageData?.ptt) : false;
   const rawMsg =
-    type === 'image' && messageData?.rawMsg ? messageData.rawMsg : null;
+    isMedia && messageData?.rawMsg ? messageData.rawMsg : null;
   const isThumbnail =
     type === 'image' ? Boolean(messageData?.isThumbnail && mediaUrl) : false;
-  const mediaExpired =
-    type === 'image' ? Boolean(messageData?.mediaExpired) : false;
+  const mediaExpired = isMedia ? Boolean(messageData?.mediaExpired) : false;
 
   if (type === 'text' && !text) {
     return { added: false, message: null, chat: null };
   }
-  if (type === 'image' && !mediaUrl && !rawMsg && !mediaExpired) {
+  if (isMedia && !mediaUrl && !rawMsg && !mediaExpired) {
     return { added: false, message: null, chat: null };
   }
 
@@ -854,13 +869,13 @@ export function addMessage(rawChatId, messageData, options = {}) {
     fromMe,
     type,
     text,
-    ...(type === 'image'
+    ...(isMedia
       ? {
           mediaUrl,
           mimetype,
-          isThumbnail,
           mediaExpired,
           rawMsg,
+          ...(type === 'image' ? { isThumbnail } : { seconds, ptt }),
         }
       : {}),
     timestamp: normalizeTimestamp(messageData.timestamp, { fallbackNow: true }),
@@ -878,9 +893,16 @@ export function addMessage(rawChatId, messageData, options = {}) {
     if (resolvedStatus && duplicate.status !== resolvedStatus) {
       duplicate.status = resolvedStatus;
     }
-    if (type === 'image' && mediaUrl && (!duplicate.mediaUrl || duplicate.isThumbnail) && !isThumbnail) {
+    if (
+      isMedia &&
+      mediaUrl &&
+      (!duplicate.mediaUrl || duplicate.isThumbnail) &&
+      !isThumbnail
+    ) {
       duplicate.mediaUrl = mediaUrl;
-      duplicate.isThumbnail = false;
+      if (type === 'image') {
+        duplicate.isThumbnail = false;
+      }
       duplicate.mediaExpired = false;
       duplicate.rawMsg = null;
     }
@@ -1337,9 +1359,31 @@ function decodeBytesField(val) {
 }
 
 function compactRawMsgForCache(rawMsg) {
-  const img = rawMsg?.message?.imageMessage;
-  if (!rawMsg?.key || !img) {
+  const mediaField = rawMsg?.message?.imageMessage
+    ? 'imageMessage'
+    : rawMsg?.message?.audioMessage
+      ? 'audioMessage'
+      : null;
+  if (!rawMsg?.key || !mediaField) {
     return null;
+  }
+
+  const mediaNode = rawMsg.message[mediaField];
+  const baseFields = {
+    url: mediaNode.url,
+    directPath: mediaNode.directPath,
+    mimetype: mediaNode.mimetype,
+    fileLength: mediaNode.fileLength,
+    mediaKey: encodeBytesField(mediaNode.mediaKey),
+    fileSha256: encodeBytesField(mediaNode.fileSha256),
+    fileEncSha256: encodeBytesField(mediaNode.fileEncSha256),
+  };
+
+  if (mediaField === 'imageMessage') {
+    baseFields.caption = mediaNode.caption;
+  } else {
+    baseFields.seconds = mediaNode.seconds;
+    baseFields.ptt = Boolean(mediaNode.ptt);
   }
 
   // Conserva únicamente metadatos livianos de descifrado (sin jpegThumbnail ni Data URLs Base64)
@@ -1349,35 +1393,31 @@ function compactRawMsgForCache(rawMsg) {
       fallbackNow: false,
     }),
     message: {
-      imageMessage: {
-        url: img.url,
-        directPath: img.directPath,
-        mimetype: img.mimetype,
-        caption: img.caption,
-        fileLength: img.fileLength,
-        mediaKey: encodeBytesField(img.mediaKey),
-        fileSha256: encodeBytesField(img.fileSha256),
-        fileEncSha256: encodeBytesField(img.fileEncSha256),
-      },
+      [mediaField]: baseFields,
     },
   };
 }
 
 function restoreCompactRawMsg(cachedRaw) {
-  const img = cachedRaw?.message?.imageMessage;
-  if (!cachedRaw?.key || !img) {
+  const mediaField = cachedRaw?.message?.imageMessage
+    ? 'imageMessage'
+    : cachedRaw?.message?.audioMessage
+      ? 'audioMessage'
+      : null;
+  if (!cachedRaw?.key || !mediaField) {
     return null;
   }
 
+  const mediaNode = cachedRaw.message[mediaField];
   return {
     key: cachedRaw.key,
     messageTimestamp: cachedRaw.messageTimestamp,
     message: {
-      imageMessage: {
-        ...img,
-        mediaKey: decodeBytesField(img.mediaKey),
-        fileSha256: decodeBytesField(img.fileSha256),
-        fileEncSha256: decodeBytesField(img.fileEncSha256),
+      [mediaField]: {
+        ...mediaNode,
+        mediaKey: decodeBytesField(mediaNode.mediaKey),
+        fileSha256: decodeBytesField(mediaNode.fileSha256),
+        fileEncSha256: decodeBytesField(mediaNode.fileEncSha256),
       },
     },
   };
@@ -1396,6 +1436,23 @@ function serializeMessageForCache(msg) {
       type: 'image',
       text: typeof msg.text === 'string' ? msg.text : '',
       mimetype: msg.mimetype || 'image/jpeg',
+      timestamp: msg.timestamp,
+      mediaExpired: Boolean(msg.mediaExpired),
+      ...(msg.status ? { status: msg.status } : {}),
+      ...(compactRaw ? { rawMsg: compactRaw } : {}),
+    };
+  }
+
+  if (msg.type === 'audio') {
+    const compactRaw = compactRawMsgForCache(msg.rawMsg);
+    return {
+      id: msg.id,
+      fromMe: Boolean(msg.fromMe),
+      type: 'audio',
+      text: '',
+      mimetype: msg.mimetype || 'audio/ogg; codecs=opus',
+      seconds: Number(msg.seconds) || 0,
+      ptt: Boolean(msg.ptt),
       timestamp: msg.timestamp,
       mediaExpired: Boolean(msg.mediaExpired),
       ...(msg.status ? { status: msg.status } : {}),
@@ -1448,7 +1505,15 @@ export function flushSessionCacheSync(filePath = activeCacheFile) {
           : list;
       const compacted = recent
         .map(serializeMessageForCache)
-        .filter((item) => item && (item.type === 'text' || item.rawMsg || item.text || item.mediaExpired));
+        .filter(
+          (item) =>
+            item &&
+            (item.type === 'text' ||
+              item.type === 'audio' ||
+              item.rawMsg ||
+              item.text ||
+              item.mediaExpired)
+        );
       if (compacted.length > 0) {
         serializedMessages[chatId] = compacted;
       }
@@ -1562,6 +1627,25 @@ export function loadSessionCache(filePath = DEFAULT_CACHE_FILE) {
               mediaUrl: null,
               mimetype: msg.mimetype || 'image/jpeg',
               isThumbnail: false,
+              mediaExpired: restoredRaw ? Boolean(msg.mediaExpired) : true,
+              rawMsg: restoredRaw,
+              timestamp: msg.timestamp,
+              status: msg.status,
+            });
+            if (saved.added) {
+              loadedMessagesCount += 1;
+            }
+          } else if (msg.type === 'audio') {
+            const restoredRaw = restoreCompactRawMsg(msg.rawMsg);
+            const saved = addMessage(chatId, {
+              id: msg.id,
+              fromMe: msg.fromMe,
+              type: 'audio',
+              text: '',
+              mediaUrl: null,
+              mimetype: msg.mimetype || 'audio/ogg; codecs=opus',
+              seconds: Number(msg.seconds) || 0,
+              ptt: Boolean(msg.ptt),
               mediaExpired: restoredRaw ? Boolean(msg.mediaExpired) : true,
               rawMsg: restoredRaw,
               timestamp: msg.timestamp,

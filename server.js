@@ -60,6 +60,7 @@ const PUBLIC_DIR = path.join(__dirname, 'public');
 const BASE_RECONNECT_DELAY_MS = 3000;
 const MAX_RECONNECT_DELAY_MS = 30000;
 const MAX_IMAGE_BYTES = 12 * 1024 * 1024;
+const MAX_AUDIO_BYTES = 16 * 1024 * 1024;
 const MEDIA_HYDRATION_CONCURRENCY = 3;
 const MEDIA_RETRY_DELAY_MS = 1500;
 const baileysLogger = pino({ level: 'silent' });
@@ -377,9 +378,22 @@ function extractMessageContent(rawMsg) {
   }
 
   if (content.audioMessage) {
+    const mimetype =
+      typeof content.audioMessage.mimetype === 'string' &&
+      content.audioMessage.mimetype.startsWith('audio/')
+        ? content.audioMessage.mimetype
+        : 'audio/ogg; codecs=opus';
+    const seconds = Math.max(
+      0,
+      Math.round(Number(content.audioMessage.seconds) || 0)
+    );
+
     return {
-      kind: 'text',
-      text: content.audioMessage.ptt ? '[Nota de voz]' : '[Audio]',
+      kind: 'audio',
+      audioMessage: content.audioMessage,
+      mimetype,
+      seconds,
+      ptt: Boolean(content.audioMessage.ptt),
     };
   }
 
@@ -509,6 +523,44 @@ function parseIncomingImagePayload(base64Data, fallbackMime = 'image/jpeg') {
   };
 }
 
+function parseIncomingAudioPayload(
+  base64Data,
+  fallbackMime = 'audio/ogg; codecs=opus'
+) {
+  if (typeof base64Data !== 'string' || !base64Data.trim()) {
+    return null;
+  }
+
+  let mimetype =
+    typeof fallbackMime === 'string' && fallbackMime.trim().startsWith('audio/')
+      ? fallbackMime.trim()
+      : 'audio/ogg; codecs=opus';
+  let rawBase64 = base64Data.trim();
+
+  const dataUrlMatch = rawBase64.match(
+    /^data:(audio\/[a-zA-Z0-9.+_-]+(?:\s*;\s*codecs=[^;,]+)?);base64,(.+)$/s
+  );
+  if (dataUrlMatch) {
+    mimetype = dataUrlMatch[1].trim();
+    rawBase64 = dataUrlMatch[2];
+  }
+
+  if (!mimetype.startsWith('audio/')) {
+    return null;
+  }
+
+  const buffer = Buffer.from(rawBase64, 'base64');
+  if (buffer.length === 0 || buffer.length > MAX_AUDIO_BYTES) {
+    return null;
+  }
+
+  return {
+    buffer,
+    mimetype,
+    mediaUrl: `data:${mimetype};base64,${buffer.toString('base64')}`,
+  };
+}
+
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -586,7 +638,11 @@ function collectStreamToBuffer(stream, maxBytes = MAX_IMAGE_BYTES) {
 /**
  * Descarga multimedia vía stream con manejo explícito de eventos 'error' y reintento automático (1.5s).
  */
-async function safeDownloadMedia(rawMsg, retries = 1) {
+async function safeDownloadMedia(
+  rawMsg,
+  retries = 1,
+  maxBytes = MAX_IMAGE_BYTES
+) {
   const unwrappedMsg = unwrapMessage(rawMsg);
   const msgId = unwrappedMsg?.key?.id || rawMsg?.key?.id || 'sin-id';
 
@@ -611,7 +667,7 @@ async function safeDownloadMedia(rawMsg, retries = 1) {
         }
       );
 
-      const buffer = await collectStreamToBuffer(stream, MAX_IMAGE_BYTES);
+      const buffer = await collectStreamToBuffer(stream, maxBytes);
       if (Buffer.isBuffer(buffer) && buffer.length > 0) {
         return buffer;
       }
@@ -637,7 +693,7 @@ async function safeDownloadMedia(rawMsg, retries = 1) {
 }
 
 /**
- * Descarga bajo demanda los buffers de imágenes pendientes dentro de un bloque paginado (<= 30 mensajes),
+ * Descarga bajo demanda los buffers de imágenes y audios pendientes dentro de un bloque paginado (<= 30 mensajes),
  * cachea los Data URLs resueltos en store.js y omite rawMsg antes de emitir por Socket.io.
  */
 async function hydrateMediaBatch(chatId, messagesBatch = [], { forceRetry = false } = {}) {
@@ -650,12 +706,20 @@ async function hydrateMediaBatch(chatId, messagesBatch = [], { forceRetry = fals
 
   for (let i = 0; i < hydrated.length; i += 1) {
     const msg = hydrated[i];
-    const needsFullImage = !msg?.mediaUrl || Boolean(msg?.isThumbnail);
-    const eligible = forceRetry
-      ? needsFullImage
-      : needsFullImage && (!msg?.mediaExpired || Boolean(msg?.isThumbnail));
+    const isSupportedMedia = msg?.type === 'image' || msg?.type === 'audio';
+    if (!isSupportedMedia || !msg.rawMsg) {
+      continue;
+    }
 
-    if (msg?.type === 'image' && eligible && msg.rawMsg) {
+    const needsDownload =
+      msg.type === 'image'
+        ? !msg.mediaUrl || Boolean(msg.isThumbnail)
+        : !msg.mediaUrl;
+    const eligible = forceRetry
+      ? needsDownload
+      : needsDownload && (!msg.mediaExpired || Boolean(msg.isThumbnail));
+
+    if (eligible) {
       pendingIndices.push(i);
     }
   }
@@ -670,10 +734,14 @@ async function hydrateMediaBatch(chatId, messagesBatch = [], { forceRetry = fals
         cursor += 1;
         const msg = hydrated[currentIndex];
         const unwrappedRawMsg = unwrapMessage(msg.rawMsg);
+        const isAudio = msg.type === 'audio';
+        const mediaNode = isAudio
+          ? unwrappedRawMsg?.message?.audioMessage
+          : unwrappedRawMsg?.message?.imageMessage;
 
-        if (!unwrappedRawMsg?.message?.imageMessage) {
+        if (!mediaNode) {
           console.error(
-            `[MEDIA FAIL] id=${msg.id} motivo=imageMessage no encontrado tras unwrapMessage`
+            `[MEDIA FAIL] id=${msg.id} motivo=${isAudio ? 'audioMessage' : 'imageMessage'} no encontrado tras unwrapMessage`
           );
           hydrated[currentIndex] = {
             ...msg,
@@ -683,29 +751,34 @@ async function hydrateMediaBatch(chatId, messagesBatch = [], { forceRetry = fals
           continue;
         }
 
-        const buffer = await safeDownloadMedia(unwrappedRawMsg, 1);
+        const maxBytes = isAudio ? MAX_AUDIO_BYTES : MAX_IMAGE_BYTES;
+        const buffer = await safeDownloadMedia(unwrappedRawMsg, 1, maxBytes);
 
         if (
           Buffer.isBuffer(buffer) &&
           buffer.length > 0 &&
-          buffer.length <= MAX_IMAGE_BYTES
+          buffer.length <= maxBytes
         ) {
-          const safeMime = msg.mimetype || 'image/jpeg';
+          const safeMime =
+            msg.mimetype || (isAudio ? 'audio/ogg; codecs=opus' : 'image/jpeg');
           const dataUrl = `data:${safeMime};base64,${buffer.toString('base64')}`;
           const updated = attachMediaUrl(chatId, msg.id, dataUrl, safeMime);
           console.log(
-            `[MEDIA OK] id=${msg.id} chat=${chatId} size=${buffer.length}B`
+            `[MEDIA OK] id=${msg.id} type=${msg.type} chat=${chatId} size=${buffer.length}B`
           );
           io.emit('message:media-updated', {
             ok: true,
             chatId,
             messageId: msg.id,
+            type: msg.type,
+            mimetype: safeMime,
             mediaUrl: dataUrl,
             isThumbnail: false,
           });
           hydrated[currentIndex] = updated || {
             ...msg,
             mediaUrl: dataUrl,
+            mimetype: safeMime,
             isThumbnail: false,
             mediaExpired: false,
             canRetry: false,
@@ -780,13 +853,13 @@ async function rehydratePendingMediaForOpenChats() {
     const page = getChatMessagesPage(chatId, 0, MESSAGES_PAGE_SIZE, {
       includeRaw: true,
     });
-    const hasPendingThumbnails = page.messages.some(
+    const hasPendingMedia = page.messages.some(
       (msg) =>
-        msg?.type === 'image' &&
+        (msg?.type === 'image' || msg?.type === 'audio') &&
         msg.rawMsg &&
         (!msg.mediaUrl || msg.isThumbnail)
     );
-    if (hasPendingThumbnails) {
+    if (hasPendingMedia) {
       await hydrateMediaBatch(page.chatId, page.messages, { forceRetry: true });
     }
   }
@@ -892,6 +965,40 @@ async function handleIncomingWAMessages(
           mediaUrl: resolvedMediaUrl,
           mimetype: extracted.mimetype,
           isThumbnail,
+          mediaExpired: false,
+          rawMsg: rawMsgRef,
+          timestamp: messageTimestamp,
+          status: fromMe ? mapWAStatusToAck(normalizedMsg.status) || 'sent' : undefined,
+        },
+        baseOptions
+      );
+    } else if (extracted.kind === 'audio') {
+      let resolvedMediaUrl = null;
+      let rawMsgRef = normalizedMsg;
+
+      if (downloadImages) {
+        const buffer = await safeDownloadMedia(normalizedMsg, 1, MAX_AUDIO_BYTES);
+        if (
+          Buffer.isBuffer(buffer) &&
+          buffer.length > 0 &&
+          buffer.length <= MAX_AUDIO_BYTES
+        ) {
+          resolvedMediaUrl = `data:${extracted.mimetype};base64,${buffer.toString('base64')}`;
+          rawMsgRef = null;
+        }
+      }
+
+      result = addMessage(
+        chatId,
+        {
+          id: normalizedMsg.key?.id,
+          fromMe,
+          type: 'audio',
+          text: '',
+          mediaUrl: resolvedMediaUrl,
+          mimetype: extracted.mimetype,
+          seconds: extracted.seconds,
+          ptt: extracted.ptt,
           mediaExpired: false,
           rawMsg: rawMsgRef,
           timestamp: messageTimestamp,
@@ -1143,13 +1250,17 @@ io.on('connection', (socket) => {
     const rawMessages = getChatMessages(chatId, { includeRaw: true });
     const targetMsg = rawMessages.find((msg) => msg.id === messageId);
 
-    if (!targetMsg || targetMsg.type !== 'image') {
+    if (
+      !targetMsg ||
+      (targetMsg.type !== 'image' && targetMsg.type !== 'audio')
+    ) {
       reply({
         ok: false,
         chatId,
         messageId,
+        type: targetMsg?.type || null,
         mediaUrl: null,
-        error: 'Mensaje de imagen no encontrado en memoria.',
+        error: 'Mensaje multimedia no encontrado en memoria.',
       });
       return;
     }
@@ -1158,13 +1269,15 @@ io.on('connection', (socket) => {
       forceRetry: true,
     });
 
-    const hasResolvedImage = Boolean(hydrated?.mediaUrl && !hydrated?.isThumbnail);
-    const hasAnyImage = Boolean(hydrated?.mediaUrl);
+    const hasResolvedMedia = Boolean(hydrated?.mediaUrl && !hydrated?.isThumbnail);
+    const hasAnyMedia = Boolean(hydrated?.mediaUrl);
 
     reply({
-      ok: hasResolvedImage || hasAnyImage,
+      ok: hasResolvedMedia || hasAnyMedia,
       chatId,
       messageId,
+      type: hydrated?.type || targetMsg.type,
+      mimetype: hydrated?.mimetype || targetMsg.mimetype || null,
       mediaUrl: hydrated?.mediaUrl || null,
       isThumbnail: Boolean(hydrated?.isThumbnail),
       mediaExpired: Boolean(hydrated?.mediaExpired),
@@ -1352,6 +1465,120 @@ io.on('connection', (socket) => {
         chatId,
         status: 'error',
         error: error.message || 'No se pudo enviar la imagen.',
+      });
+    }
+  });
+
+  socket.on('message:send-audio', async (payload, ack) => {
+    const chatId = typeof payload?.chatId === 'string' ? payload.chatId.trim() : '';
+    const seconds = Math.max(0, Math.round(Number(payload?.seconds) || 0));
+    const clientTempId =
+      typeof payload?.clientTempId === 'string' ? payload.clientTempId : null;
+
+    const respond = (response) => {
+      socket.emit('message:ack', response);
+      socket.emit('message:sent', response);
+      if (typeof ack === 'function') {
+        ack(response);
+      }
+    };
+
+    if (!chatId) {
+      respond({
+        ok: false,
+        clientTempId,
+        chatId,
+        status: 'error',
+        error: 'Se requiere chatId válido para enviar la nota de voz.',
+      });
+      return;
+    }
+
+    if (!activeSocket || !sessionState.connected) {
+      respond({
+        ok: false,
+        clientTempId,
+        chatId,
+        status: 'error',
+        error: 'WhatsApp no está conectado actualmente.',
+      });
+      return;
+    }
+
+    const parsed = parseIncomingAudioPayload(payload?.base64Data, payload?.mimetype);
+    if (!parsed) {
+      respond({
+        ok: false,
+        clientTempId,
+        chatId,
+        status: 'error',
+        error: 'Audio inválido o supera el tamaño máximo permitido (16 MB).',
+      });
+      return;
+    }
+
+    try {
+      const sentMsg = await activeSocket.sendMessage(chatId, {
+        audio: parsed.buffer,
+        mimetype: parsed.mimetype || 'audio/ogg; codecs=opus',
+        ptt: true,
+        ...(seconds > 0 ? { seconds } : {}),
+      });
+
+      if (sentMsg?.key?.id) {
+        saveRawMessage(
+          chatId,
+          sentMsg.key.id,
+          sentMsg.message || {
+            audioMessage: {
+              mimetype: parsed.mimetype,
+              seconds,
+              ptt: true,
+            },
+          }
+        );
+      }
+
+      const saved = addMessage(chatId, {
+        id: sentMsg?.key?.id,
+        fromMe: true,
+        type: 'audio',
+        text: '',
+        mediaUrl: parsed.mediaUrl,
+        mimetype: parsed.mimetype,
+        seconds,
+        ptt: true,
+        timestamp: sentMsg?.messageTimestamp ?? Date.now(),
+        status: 'sent',
+      });
+
+      const confirmation = {
+        ok: true,
+        clientTempId,
+        chatId,
+        messageId: saved.message?.id ?? null,
+        status: 'sent',
+        message: saved.message,
+        chat: saved.chat,
+      };
+      respond(confirmation);
+
+      if (saved.added) {
+        io.emit('message:new', {
+          chatId,
+          message: saved.message,
+          chat: saved.chat,
+        });
+      }
+      emitChatsUpdate();
+    } catch (error) {
+      console.error('[WhatsApp] Error al enviar nota de voz:', error.message);
+      respond({
+        ok: false,
+        clientTempId,
+        chatId,
+        status: 'error',
+        error: error.message || 'No se pudo enviar la nota de voz.',
       });
     }
   });
