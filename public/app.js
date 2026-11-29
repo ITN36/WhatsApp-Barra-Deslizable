@@ -58,6 +58,7 @@ const elements = {
 const MAX_CLIENT_IMAGE_BYTES = 12 * 1024 * 1024;
 const MAX_CLIENT_AUDIO_BYTES = 16 * 1024 * 1024;
 const MAX_CLIENT_VIDEO_BYTES = 45 * 1024 * 1024;
+const AUDIO_SEND_TIMEOUT_MS = 20000;
 const ALBUM_GROUP_WINDOW_MS = 30000;
 const CHATS_PAGE_SIZE = 15;
 const SENDER_PALETTE = [
@@ -786,7 +787,7 @@ function updateNetworkStatusPill(connState, customLabel = null) {
     customLabel || labels[normalized] || 'Conectando...';
 }
 
-function getAckDescriptor(status) {
+function getAckDescriptor(status, customErrorText = null) {
   switch (status) {
     case 'pending':
       return { symbol: '⏳', className: 'ack-pending', title: 'Enviando...' };
@@ -797,7 +798,11 @@ function getAckDescriptor(status) {
     case 'read':
       return { symbol: '✓✓', className: 'ack-read', title: 'Leído' };
     case 'error':
-      return { symbol: '!', className: 'ack-error', title: 'Error al enviar' };
+      return {
+        symbol: '⚠️ Error al enviar',
+        className: 'ack-error',
+        title: customErrorText || 'Error al enviar',
+      };
     default:
       return { symbol: '✓', className: 'ack-sent', title: 'Enviado' };
   }
@@ -1522,15 +1527,66 @@ function findMessageRowByIds(ids = []) {
   return null;
 }
 
-function updateRenderedMessageAck(targetId, realMessageId, status) {
+const pendingSendSettlements = new Map();
+
+function settlePendingSend(clientTempId) {
+  if (!clientTempId) {
+    return;
+  }
+  const entry = pendingSendSettlements.get(clientTempId);
+  if (entry) {
+    entry.settled = true;
+    clearTimeout(entry.timeoutId);
+    pendingSendSettlements.delete(clientTempId);
+  }
+}
+
+function updateRenderedMessageAck(
+  targetId,
+  realMessageId,
+  status,
+  { errorMessage = null, mediaUrl = null, mimetype = null } = {}
+) {
   if (targetId && realMessageId && targetId !== realMessageId) {
-    const storedMsg = state.activeMessages.find((m) => m.id === targetId);
-    if (storedMsg) {
-      storedMsg.id = realMessageId;
+    const tempRow = findMessageRowByIds([targetId]);
+    const existingRealRow = findMessageRowByIds([realMessageId]);
+    if (tempRow && existingRealRow && tempRow !== existingRealRow) {
+      existingRealRow.remove();
     }
+
+    const tempMsg = state.activeMessages.find((m) => m.id === targetId);
+    if (tempMsg) {
+      state.activeMessages = state.activeMessages.filter(
+        (m) => m.id !== realMessageId || m === tempMsg
+      );
+      tempMsg.id = realMessageId;
+      tempMsg.status = status;
+      if (mediaUrl) {
+        tempMsg.mediaUrl = mediaUrl;
+      }
+      if (mimetype) {
+        tempMsg.mimetype = mimetype;
+      }
+    }
+    state.renderedMessageIds.delete(targetId);
+    state.renderedMessageIds.add(realMessageId);
+
     for (const slide of state.chatImages) {
       if (slide.messageId === targetId) {
         slide.messageId = realMessageId;
+      }
+    }
+  } else {
+    const targetMsg = state.activeMessages.find(
+      (m) => m.id === (realMessageId || targetId)
+    );
+    if (targetMsg) {
+      targetMsg.status = status;
+      if (mediaUrl) {
+        targetMsg.mediaUrl = mediaUrl;
+      }
+      if (mimetype) {
+        targetMsg.mimetype = mimetype;
       }
     }
   }
@@ -1553,9 +1609,16 @@ function updateRenderedMessageAck(targetId, realMessageId, status) {
     state.renderedMessageIds.add(realMessageId);
   }
 
+  if (mediaUrl && isSafeAudioDataUrl(mediaUrl)) {
+    const audioEl = row.querySelector('audio.message-audio');
+    if (audioEl && audioEl.getAttribute('src') !== mediaUrl) {
+      audioEl.src = mediaUrl;
+    }
+  }
+
   const ackEl = row.querySelector('.message-ack');
   if (ackEl) {
-    const ack = getAckDescriptor(status);
+    const ack = getAckDescriptor(status, errorMessage);
     ackEl.className = `message-ack ${ack.className}`;
     ackEl.textContent = ack.symbol;
     ackEl.title = ack.title;
@@ -2379,13 +2442,65 @@ function emitRecordedAudioBlob(blob, mimeType, durationSeconds, targetChatId) {
       });
     }
 
-    socket.emit('message:send-audio', {
-      chatId: targetChatId,
-      base64Data,
-      mimetype: mimeType,
-      seconds: durationSeconds,
-      clientTempId,
-    });
+    const entry = { settled: false, timeoutId: null };
+    entry.timeoutId = setTimeout(() => {
+      if (entry.settled) {
+        return;
+      }
+      entry.settled = true;
+      pendingSendSettlements.delete(clientTempId);
+      const timeoutMsg =
+        'Tiempo de espera agotado (20s) al enviar la nota de voz.';
+      if (state.selectedChatId === targetChatId) {
+        updateRenderedMessageAck(clientTempId, null, 'error', {
+          errorMessage: timeoutMsg,
+        });
+        elements.activeChatSubtitle.textContent = `Error al enviar: ${timeoutMsg}`;
+      }
+    }, AUDIO_SEND_TIMEOUT_MS);
+    pendingSendSettlements.set(clientTempId, entry);
+
+    socket.emit(
+      'message:send-audio',
+      {
+        chatId: targetChatId,
+        base64Data,
+        mimetype: mimeType,
+        seconds: durationSeconds,
+        clientTempId,
+      },
+      (result) => {
+        if (entry.settled) {
+          return;
+        }
+        settlePendingSend(clientTempId);
+
+        if (result?.ok && result?.message) {
+          if (state.selectedChatId === targetChatId) {
+            updateRenderedMessageAck(
+              clientTempId,
+              result.message.id || result.messageId || null,
+              result.status || result.message.status || 'sent',
+              {
+                mediaUrl: result.message.mediaUrl || null,
+                mimetype: result.message.mimetype || null,
+              }
+            );
+            elements.activeChatSubtitle.textContent = 'Conectado en tiempo real';
+          }
+          return;
+        }
+
+        const errorMsg =
+          result?.error || 'No se pudo enviar la nota de voz.';
+        if (state.selectedChatId === targetChatId) {
+          updateRenderedMessageAck(clientTempId, null, 'error', {
+            errorMessage: errorMsg,
+          });
+          elements.activeChatSubtitle.textContent = `Error al enviar: ${errorMsg}`;
+        }
+      }
+    );
   };
   reader.readAsDataURL(blob);
 }
@@ -3371,7 +3486,7 @@ socket.on(
   }
 );
 
-socket.on('message:new', ({ chatId, message, chat }) => {
+socket.on('message:new', ({ chatId, message, chat, clientTempId }) => {
   if (chat) {
     const existingIndex = state.chats.findIndex((c) => c.id === chat.id);
     if (existingIndex >= 0) {
@@ -3384,6 +3499,31 @@ socket.on('message:new', ({ chatId, message, chat }) => {
   }
 
   if (chatId === state.selectedChatId && message) {
+    if (clientTempId && state.renderedMessageIds.has(clientTempId)) {
+      settlePendingSend(clientTempId);
+      updateRenderedMessageAck(
+        clientTempId,
+        message.id || null,
+        message.status || 'sent',
+        {
+          mediaUrl: message.mediaUrl || null,
+          mimetype: message.mimetype || null,
+        }
+      );
+      return;
+    }
+    if (message.id && state.renderedMessageIds.has(message.id)) {
+      updateRenderedMessageAck(
+        message.id,
+        message.id,
+        message.status || 'sent',
+        {
+          mediaUrl: message.mediaUrl || null,
+          mimetype: message.mimetype || null,
+        }
+      );
+      return;
+    }
     appendMessage(message);
   }
 });
@@ -3393,11 +3533,20 @@ socket.on('message:ack', (result) => {
     return;
   }
 
+  if (result.clientTempId) {
+    settlePendingSend(result.clientTempId);
+  }
+
   if (result.chatId === state.selectedChatId) {
     updateRenderedMessageAck(
       result.clientTempId,
       result.messageId || result.message?.id,
-      result.ok === false ? 'error' : result.status || 'sent'
+      result.ok === false ? 'error' : result.status || 'sent',
+      {
+        errorMessage: result.ok === false ? result.error || null : null,
+        mediaUrl: result.message?.mediaUrl || null,
+        mimetype: result.message?.mimetype || null,
+      }
     );
   }
 
