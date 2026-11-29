@@ -45,6 +45,7 @@ import {
   saveRawMessage,
   searchChats,
   selectRecentHistoryMessages,
+  setOwnIdentity,
   updateMessageStatus,
   updateRawMessageMedia,
   upsertChats,
@@ -360,7 +361,95 @@ function unwrapMessage(rawMsg) {
   return { message: normalizedContent };
 }
 
-function extractMessageContent(rawMsg) {
+function extractQuotedMessage(content, { chatId = '' } = {}) {
+  const contextInfo =
+    content?.extendedTextMessage?.contextInfo ||
+    content?.imageMessage?.contextInfo ||
+    content?.videoMessage?.contextInfo ||
+    content?.audioMessage?.contextInfo ||
+    content?.documentMessage?.contextInfo ||
+    content?.stickerMessage?.contextInfo ||
+    null;
+
+  if (!contextInfo?.quotedMessage || !contextInfo?.stanzaId) {
+    return null;
+  }
+
+  const unwrappedQuoted =
+    unwrapMessage({ message: contextInfo.quotedMessage })?.message ||
+    contextInfo.quotedMessage;
+
+  let type = 'text';
+  let text = '';
+
+  if (unwrappedQuoted.imageMessage) {
+    type = 'image';
+    text =
+      typeof unwrappedQuoted.imageMessage.caption === 'string' &&
+      unwrappedQuoted.imageMessage.caption.trim()
+        ? unwrappedQuoted.imageMessage.caption.trim()
+        : '📷 Imagen';
+  } else if (unwrappedQuoted.videoMessage) {
+    type = 'video';
+    text =
+      typeof unwrappedQuoted.videoMessage.caption === 'string' &&
+      unwrappedQuoted.videoMessage.caption.trim()
+        ? unwrappedQuoted.videoMessage.caption.trim()
+        : '🎥 Video';
+  } else if (unwrappedQuoted.audioMessage) {
+    type = 'audio';
+    text = unwrappedQuoted.audioMessage.ptt ? '🎤 Nota de voz' : '🎵 Audio';
+  } else if (unwrappedQuoted.stickerMessage) {
+    type = 'sticker';
+    text = '✨ Sticker';
+  } else if (unwrappedQuoted.documentMessage) {
+    type = 'document';
+    text =
+      unwrappedQuoted.documentMessage.fileName ||
+      unwrappedQuoted.documentMessage.title ||
+      '📄 Documento';
+  } else if (
+    typeof unwrappedQuoted.conversation === 'string' &&
+    unwrappedQuoted.conversation.trim()
+  ) {
+    type = 'text';
+    text = unwrappedQuoted.conversation.trim();
+  } else if (
+    typeof unwrappedQuoted.extendedTextMessage?.text === 'string' &&
+    unwrappedQuoted.extendedTextMessage.text.trim()
+  ) {
+    type = 'text';
+    text = unwrappedQuoted.extendedTextMessage.text.trim();
+  } else {
+    type = 'text';
+    text = '💬 Mensaje';
+  }
+
+  let senderJid = '';
+  const rawParticipant =
+    contextInfo.participant ||
+    contextInfo.participantPn ||
+    contextInfo.participantAlt ||
+    '';
+  if (rawParticipant) {
+    try {
+      senderJid = jidNormalizedUser(rawParticipant);
+    } catch {
+      senderJid = normalizeJid(rawParticipant);
+    }
+  } else if (chatId && !chatId.endsWith('@g.us')) {
+    senderJid = canonicalizeChatId(chatId) || chatId;
+  }
+
+  return {
+    id: String(contextInfo.stanzaId),
+    senderJid,
+    type,
+    text,
+  };
+}
+
+function extractMessageContent(rawMsg, { chatId = '' } = {}) {
   const normalized = unwrapMessage(rawMsg);
   const content = normalized?.message;
   if (!content) {
@@ -372,6 +461,9 @@ function extractMessageContent(rawMsg) {
   if (content.albumMessage && !content.imageMessage) {
     return null;
   }
+
+  const quoted = extractQuotedMessage(content, { chatId });
+  const attachQuoted = (payload) => (quoted ? { ...payload, quoted } : payload);
 
   // Evalúa imageMessage primero para garantizar clasificación obligatoria type: 'image'
   if (content.imageMessage) {
@@ -389,28 +481,28 @@ function extractMessageContent(rawMsg) {
       content.imageMessage.jpegThumbnail
     );
 
-    return {
+    return attachQuoted({
       kind: 'image',
       imageMessage: content.imageMessage,
       caption,
       mimetype,
       thumbnailUrl,
-    };
+    });
   }
 
   if (typeof content.conversation === 'string' && content.conversation.length > 0) {
-    return { kind: 'text', text: content.conversation };
+    return attachQuoted({ kind: 'text', text: content.conversation });
   }
 
   if (
     typeof content.extendedTextMessage?.text === 'string' &&
     content.extendedTextMessage.text.length > 0
   ) {
-    return { kind: 'text', text: content.extendedTextMessage.text };
+    return attachQuoted({ kind: 'text', text: content.extendedTextMessage.text });
   }
 
   if (content.stickerMessage) {
-    return { kind: 'text', text: '[Sticker]' };
+    return attachQuoted({ kind: 'text', text: '[Sticker]' });
   }
 
   if (content.audioMessage) {
@@ -424,13 +516,13 @@ function extractMessageContent(rawMsg) {
       Math.round(Number(content.audioMessage.seconds) || 0)
     );
 
-    return {
+    return attachQuoted({
       kind: 'audio',
       audioMessage: content.audioMessage,
       mimetype,
       seconds,
       ptt: Boolean(content.audioMessage.ptt),
-    };
+    });
   }
 
   if (content.videoMessage) {
@@ -451,7 +543,7 @@ function extractMessageContent(rawMsg) {
       Math.round(Number(content.videoMessage.seconds) || 0)
     );
 
-    return {
+    return attachQuoted({
       kind: 'video',
       videoMessage: content.videoMessage,
       caption,
@@ -459,7 +551,7 @@ function extractMessageContent(rawMsg) {
       thumbnailUrl,
       seconds,
       gifPlayback: Boolean(content.videoMessage.gifPlayback),
-    };
+    });
   }
 
   if (content.documentMessage) {
@@ -1478,7 +1570,7 @@ async function handleIncomingWAMessages(
       saveRawMessage(chatId, normalizedMsg.key.id, normalizedMsg.message);
     }
 
-    const extracted = extractMessageContent(normalizedMsg);
+    const extracted = extractMessageContent(normalizedMsg, { chatId });
     if (!extracted) {
       continue;
     }
@@ -1535,8 +1627,11 @@ async function handleIncomingWAMessages(
             ...(senderJid ? { senderJid } : {}),
             ...(senderLid ? { senderLid } : {}),
             ...(senderPushName ? { pushName: senderPushName } : {}),
+            ...(extracted.quoted ? { quoted: extracted.quoted } : {}),
           }
-        : {};
+        : {
+            ...(extracted.quoted ? { quoted: extracted.quoted } : {}),
+          };
 
     let result = { added: false, message: null, chat: null };
 
@@ -2796,6 +2891,7 @@ async function connectWhatsAppSocket() {
       sessionState.connected = true;
       sessionState.loggedOut = false;
       sessionState.qrDataUrl = null;
+      setOwnIdentity(sock.user?.id || '', sock.user?.lid || '');
       console.log('[WhatsApp] Conexión abierta y autenticada correctamente.');
       emitConnectionState('open');
       io.emit('status', { connected: true });

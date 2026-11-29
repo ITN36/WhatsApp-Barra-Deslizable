@@ -164,6 +164,28 @@ let cacheSaveTimer = null;
 let cacheDirty = false;
 let cacheLoading = false;
 let activeCacheFile = DEFAULT_CACHE_FILE;
+let ownJid = '';
+let ownLid = '';
+
+export function setOwnIdentity(jid = '', lid = '') {
+  ownJid = normalizeJid(jid || '');
+  ownLid = normalizeJid(lid || '');
+}
+
+export function isOwnJid(rawJid) {
+  const normalized = normalizeJid(rawJid || '');
+  if (!normalized) {
+    return false;
+  }
+  if (ownJid && normalized === ownJid) {
+    return true;
+  }
+  if (ownLid && normalized === ownLid) {
+    return true;
+  }
+  const canonical = canonicalizeChatId(normalized);
+  return Boolean(ownJid && canonical && canonical === ownJid);
+}
 
 /**
  * Normaliza timestamps de Baileys (number, BigInt o protobuf Long) a milisegundos epoch.
@@ -1204,6 +1226,22 @@ export function sanitizeMessageForClient(message, rawChatId = null) {
     }
   }
 
+  if (publicMessage.quoted && typeof publicMessage.quoted === 'object') {
+    const qSenderJid = normalizeJid(publicMessage.quoted.senderJid || '');
+    const resolvedQuotedSenderName = qSenderJid
+      ? isOwnJid(qSenderJid)
+        ? 'Tú'
+        : resolveContactName(qSenderJid)
+      : '';
+    publicMessage.quoted = {
+      id: String(publicMessage.quoted.id || ''),
+      senderJid: qSenderJid,
+      senderName: resolvedQuotedSenderName || 'Participante',
+      type: publicMessage.quoted.type || 'text',
+      text: typeof publicMessage.quoted.text === 'string' ? publicMessage.quoted.text : '',
+    };
+  }
+
   return publicMessage;
 }
 
@@ -1315,6 +1353,21 @@ export function addMessage(rawChatId, messageData, options = {}) {
       ? cleanTextField(messageData?.pushName ?? options?.pushName) || ''
       : '';
 
+  const normalizedQuoted =
+    messageData?.quoted &&
+    typeof messageData.quoted === 'object' &&
+    messageData.quoted.id
+      ? {
+          id: String(messageData.quoted.id),
+          senderJid: normalizeJid(messageData.quoted.senderJid || ''),
+          type: messageData.quoted.type || 'text',
+          text:
+            typeof messageData.quoted.text === 'string'
+              ? messageData.quoted.text
+              : '',
+        }
+      : null;
+
   const normalizedMessage = {
     id:
       messageData.id ||
@@ -1325,6 +1378,7 @@ export function addMessage(rawChatId, messageData, options = {}) {
     ...(senderJid ? { senderJid } : {}),
     ...(senderLid ? { senderLid } : {}),
     ...(senderPushName ? { pushName: senderPushName } : {}),
+    ...(normalizedQuoted ? { quoted: normalizedQuoted } : {}),
     ...(isMedia
       ? {
           mediaUrl,
@@ -2025,6 +2079,7 @@ function serializeMessageForCache(msg) {
     ...(msg.senderJid ? { senderJid: msg.senderJid } : {}),
     ...(msg.senderLid ? { senderLid: msg.senderLid } : {}),
     ...(msg.pushName ? { pushName: msg.pushName } : {}),
+    ...(msg.quoted ? { quoted: msg.quoted } : {}),
   };
 
   if (msg.type === 'image') {
@@ -2296,6 +2351,7 @@ export function loadSessionCache(filePath = DEFAULT_CACHE_FILE) {
               senderJid: msg.senderJid,
               senderLid: msg.senderLid,
               pushName: msg.pushName,
+              quoted: msg.quoted || null,
               timestamp: msg.timestamp,
               status: msg.status,
             });
@@ -2326,6 +2382,7 @@ export function loadSessionCache(filePath = DEFAULT_CACHE_FILE) {
               senderJid: msg.senderJid,
               senderLid: msg.senderLid,
               pushName: msg.pushName,
+              quoted: msg.quoted || null,
               timestamp: msg.timestamp,
               status: msg.status,
             });
@@ -2357,6 +2414,7 @@ export function loadSessionCache(filePath = DEFAULT_CACHE_FILE) {
               senderJid: msg.senderJid,
               senderLid: msg.senderLid,
               pushName: msg.pushName,
+              quoted: msg.quoted || null,
               timestamp: msg.timestamp,
               status: msg.status,
             });
@@ -2372,6 +2430,7 @@ export function loadSessionCache(filePath = DEFAULT_CACHE_FILE) {
               senderJid: msg.senderJid,
               senderLid: msg.senderLid,
               pushName: msg.pushName,
+              quoted: msg.quoted || null,
               timestamp: msg.timestamp,
               status: msg.status,
             });
