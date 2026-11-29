@@ -39,6 +39,11 @@ const MEDIA_EXTENSIONS = {
   'audio/mp4': 'm4a',
   'audio/aac': 'aac',
   'audio/wav': 'wav',
+  'video/mp4': 'mp4',
+  'video/webm': 'webm',
+  'video/quicktime': 'mov',
+  'video/3gpp': '3gp',
+  'video/x-matroska': 'mkv',
 };
 
 /**
@@ -867,6 +872,10 @@ function formatMessagePreview(message) {
   if (message.type === 'audio') {
     return message.ptt ? '🎤 Nota de voz' : '🎵 Audio';
   }
+  if (message.type === 'video') {
+    const caption = typeof message.text === 'string' ? message.text.trim() : '';
+    return caption ? `🎥 ${caption}` : '🎥 Video';
+  }
   return message.text || '';
 }
 
@@ -1209,12 +1218,20 @@ export function addMessage(rawChatId, messageData, options = {}) {
       ? 'image'
       : messageData?.type === 'audio'
         ? 'audio'
-        : 'text';
-  const isMedia = type === 'image' || type === 'audio';
+        : messageData?.type === 'video'
+          ? 'video'
+          : 'text';
+  const isMedia = type === 'image' || type === 'audio' || type === 'video';
   const text = typeof messageData?.text === 'string' ? messageData.text : '';
   const mediaUrl =
     isMedia && typeof messageData?.mediaUrl === 'string'
       ? messageData.mediaUrl
+      : null;
+  const thumbnailUrl =
+    type === 'video' &&
+    typeof messageData?.thumbnailUrl === 'string' &&
+    messageData.thumbnailUrl
+      ? messageData.thumbnailUrl
       : null;
   const mimetype =
     isMedia && typeof messageData?.mimetype === 'string'
@@ -1223,12 +1240,16 @@ export function addMessage(rawChatId, messageData, options = {}) {
         ? 'image/jpeg'
         : type === 'audio'
           ? 'audio/ogg; codecs=opus'
-          : null;
+          : type === 'video'
+            ? 'video/mp4'
+            : null;
   const seconds =
-    type === 'audio'
+    type === 'audio' || type === 'video'
       ? Math.max(0, Math.round(Number(messageData?.seconds) || 0))
       : 0;
   const ptt = type === 'audio' ? Boolean(messageData?.ptt) : false;
+  const gifPlayback =
+    type === 'video' ? Boolean(messageData?.gifPlayback) : false;
   const rawMsg =
     isMedia && messageData?.rawMsg ? messageData.rawMsg : null;
   const isThumbnail =
@@ -1238,7 +1259,7 @@ export function addMessage(rawChatId, messageData, options = {}) {
   if (type === 'text' && !text) {
     return { added: false, message: null, chat: null };
   }
-  if (isMedia && !mediaUrl && !rawMsg && !mediaExpired) {
+  if (isMedia && !mediaUrl && !rawMsg && !mediaExpired && !thumbnailUrl) {
     return { added: false, message: null, chat: null };
   }
 
@@ -1306,7 +1327,11 @@ export function addMessage(rawChatId, messageData, options = {}) {
           mimetype,
           mediaExpired,
           rawMsg,
-          ...(type === 'image' ? { isThumbnail } : { seconds, ptt }),
+          ...(type === 'image'
+            ? { isThumbnail }
+            : type === 'audio'
+              ? { seconds, ptt }
+              : { thumbnailUrl, seconds, gifPlayback }),
         }
       : {}),
     timestamp: normalizeTimestamp(messageData.timestamp, { fallbackNow: true }),
@@ -1336,6 +1361,10 @@ export function addMessage(rawChatId, messageData, options = {}) {
     }
     if (!duplicate.pushName && senderPushName) {
       duplicate.pushName = senderPushName;
+      updatedExisting = true;
+    }
+    if (type === 'video' && !duplicate.thumbnailUrl && thumbnailUrl) {
+      duplicate.thumbnailUrl = thumbnailUrl;
       updatedExisting = true;
     }
     if (
@@ -1452,6 +1481,7 @@ export function attachMediaUrl(rawChatId, messageId, mediaUrl, mimetype = null) 
   target.isThumbnail = false;
   target.mediaExpired = false;
   target.rawMsg = null;
+  scheduleCacheSave();
 
   return sanitizeMessageForClient(target, chatId);
 }
@@ -1853,7 +1883,9 @@ function compactRawMsgForCache(rawMsg) {
     ? 'imageMessage'
     : rawMsg?.message?.audioMessage
       ? 'audioMessage'
-      : null;
+      : rawMsg?.message?.videoMessage
+        ? 'videoMessage'
+        : null;
   if (!rawMsg?.key || !mediaField) {
     return null;
   }
@@ -1872,6 +1904,10 @@ function compactRawMsgForCache(rawMsg) {
 
   if (mediaField === 'imageMessage') {
     baseFields.caption = mediaNode.caption;
+  } else if (mediaField === 'videoMessage') {
+    baseFields.caption = mediaNode.caption;
+    baseFields.seconds = mediaNode.seconds;
+    baseFields.gifPlayback = Boolean(mediaNode.gifPlayback);
   } else {
     baseFields.seconds = mediaNode.seconds;
     baseFields.ptt = Boolean(mediaNode.ptt);
@@ -1894,7 +1930,9 @@ function restoreCompactRawMsg(cachedRaw) {
     ? 'imageMessage'
     : cachedRaw?.message?.audioMessage
       ? 'audioMessage'
-      : null;
+      : cachedRaw?.message?.videoMessage
+        ? 'videoMessage'
+        : null;
   if (!cachedRaw?.key || !mediaField) {
     return null;
   }
@@ -1974,6 +2012,28 @@ function serializeMessageForCache(msg) {
       timestamp: msg.timestamp,
       mediaExpired: Boolean(msg.mediaExpired),
       ...lightweightMediaUrl(msg),
+      ...senderFields,
+      ...(msg.status ? { status: msg.status } : {}),
+      ...(compactRaw ? { rawMsg: compactRaw } : {}),
+    };
+  }
+
+  if (msg.type === 'video') {
+    const compactRaw = compactRawMsgForCache(msg.rawMsg);
+    return {
+      id: msg.id,
+      fromMe: Boolean(msg.fromMe),
+      type: 'video',
+      text: typeof msg.text === 'string' ? msg.text : '',
+      mimetype: msg.mimetype || 'video/mp4',
+      seconds: Number(msg.seconds) || 0,
+      gifPlayback: Boolean(msg.gifPlayback),
+      timestamp: msg.timestamp,
+      mediaExpired: Boolean(msg.mediaExpired),
+      ...lightweightMediaUrl(msg),
+      ...(typeof msg.thumbnailUrl === 'string' && msg.thumbnailUrl
+        ? { thumbnailUrl: msg.thumbnailUrl }
+        : {}),
       ...senderFields,
       ...(msg.status ? { status: msg.status } : {}),
       ...(compactRaw ? { rawMsg: compactRaw } : {}),
@@ -2195,6 +2255,34 @@ export function loadSessionCache(filePath = DEFAULT_CACHE_FILE) {
               mimetype: msg.mimetype || 'audio/ogg; codecs=opus',
               seconds: Number(msg.seconds) || 0,
               ptt: Boolean(msg.ptt),
+              mediaExpired: cachedMediaUrl
+                ? false
+                : restoredRaw
+                  ? Boolean(msg.mediaExpired)
+                  : true,
+              rawMsg: cachedMediaUrl ? null : restoredRaw,
+              senderJid: msg.senderJid,
+              senderLid: msg.senderLid,
+              pushName: msg.pushName,
+              timestamp: msg.timestamp,
+              status: msg.status,
+            });
+            if (saved.added) {
+              loadedMessagesCount += 1;
+            }
+          } else if (msg.type === 'video') {
+            const restoredRaw = restoreCompactRawMsg(msg.rawMsg);
+            const cachedMediaUrl = resolveCachedMediaUrl(msg);
+            const saved = addMessage(chatId, {
+              id: msg.id,
+              fromMe: msg.fromMe,
+              type: 'video',
+              text: msg.text || '',
+              mediaUrl: cachedMediaUrl,
+              thumbnailUrl: msg.thumbnailUrl || null,
+              mimetype: msg.mimetype || 'video/mp4',
+              seconds: Number(msg.seconds) || 0,
+              gifPlayback: Boolean(msg.gifPlayback),
               mediaExpired: cachedMediaUrl
                 ? false
                 : restoredRaw

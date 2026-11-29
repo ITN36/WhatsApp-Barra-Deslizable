@@ -50,6 +50,7 @@ import {
   MEDIA_CACHE_DIR,
   clearMediaCache,
   ensureMediaCacheDir,
+  findCachedMediaUrl,
 } from './store.js';
 import {
   RESTART_EXIT_CODE,
@@ -69,6 +70,7 @@ const BASE_RECONNECT_DELAY_MS = 3000;
 const MAX_RECONNECT_DELAY_MS = 30000;
 const MAX_IMAGE_BYTES = 12 * 1024 * 1024;
 const MAX_AUDIO_BYTES = 16 * 1024 * 1024;
+const MAX_VIDEO_BYTES = 50 * 1024 * 1024;
 const MEDIA_HYDRATION_CONCURRENCY = 3;
 const MEDIA_RETRY_DELAY_MS = 1500;
 const baileysLogger = pino({ level: 'silent' });
@@ -152,7 +154,7 @@ const createWASocket =
 const app = express();
 const httpServer = createServer(app);
 const io = new Server(httpServer, {
-  maxHttpBufferSize: 15 * 1024 * 1024,
+  maxHttpBufferSize: 50 * 1024 * 1024,
 });
 
 app.use(express.static(PUBLIC_DIR));
@@ -419,13 +421,31 @@ function extractMessageContent(rawMsg) {
   }
 
   if (content.videoMessage) {
+    const mimetype =
+      typeof content.videoMessage.mimetype === 'string' &&
+      content.videoMessage.mimetype.startsWith('video/')
+        ? content.videoMessage.mimetype
+        : 'video/mp4';
     const caption =
       typeof content.videoMessage.caption === 'string'
-        ? content.videoMessage.caption.trim()
+        ? content.videoMessage.caption
         : '';
+    const thumbnailUrl = extractThumbnailDataUrl(
+      content.videoMessage.jpegThumbnail
+    );
+    const seconds = Math.max(
+      0,
+      Math.round(Number(content.videoMessage.seconds) || 0)
+    );
+
     return {
-      kind: 'text',
-      text: caption ? `[Video] ${caption}` : '[Video]',
+      kind: 'video',
+      videoMessage: content.videoMessage,
+      caption,
+      mimetype,
+      thumbnailUrl,
+      seconds,
+      gifPlayback: Boolean(content.videoMessage.gifPlayback),
     };
   }
 
@@ -635,6 +655,40 @@ function parseIncomingAudioPayload(
     buffer,
     mimetype,
     mediaUrl: `data:${mimetype};base64,${buffer.toString('base64')}`,
+  };
+}
+
+function parseIncomingVideoPayload(base64Data, fallbackMime = 'video/mp4') {
+  if (typeof base64Data !== 'string' || !base64Data.trim()) {
+    return null;
+  }
+
+  let mimetype =
+    typeof fallbackMime === 'string' && fallbackMime.trim().startsWith('video/')
+      ? fallbackMime.trim()
+      : 'video/mp4';
+  let rawBase64 = base64Data.trim();
+
+  const dataUrlMatch = rawBase64.match(
+    /^data:(video\/[a-zA-Z0-9.+_-]+(?:\s*;\s*codecs=[^;,]+)?);base64,(.+)$/s
+  );
+  if (dataUrlMatch) {
+    mimetype = dataUrlMatch[1].trim();
+    rawBase64 = dataUrlMatch[2];
+  }
+
+  if (!mimetype.startsWith('video/')) {
+    return null;
+  }
+
+  const buffer = Buffer.from(rawBase64, 'base64');
+  if (buffer.length === 0 || buffer.length > MAX_VIDEO_BYTES) {
+    return null;
+  }
+
+  return {
+    buffer,
+    mimetype,
   };
 }
 
@@ -853,8 +907,44 @@ async function hydrateMediaBatch(chatId, messagesBatch = [], { forceRetry = fals
 
   for (let i = 0; i < hydrated.length; i += 1) {
     const msg = hydrated[i];
-    const isSupportedMedia = msg?.type === 'image' || msg?.type === 'audio';
-    if (!isSupportedMedia || !msg.rawMsg) {
+    const isSupportedMedia =
+      msg?.type === 'image' || msg?.type === 'audio' || msg?.type === 'video';
+    if (!isSupportedMedia) {
+      continue;
+    }
+
+    if (msg.type === 'video' && !msg.mediaUrl) {
+      const cachedVideoUrl = msg.id ? findCachedMediaUrl(msg.id) : null;
+      if (cachedVideoUrl) {
+        const updated = attachMediaUrl(
+          chatId,
+          msg.id,
+          cachedVideoUrl,
+          msg.mimetype || 'video/mp4'
+        );
+        io.emit('message:media-updated', {
+          ok: true,
+          chatId,
+          messageId: msg.id,
+          type: 'video',
+          mimetype: msg.mimetype || 'video/mp4',
+          mediaUrl: cachedVideoUrl,
+          isThumbnail: false,
+        });
+        hydrated[i] = updated || {
+          ...msg,
+          mediaUrl: cachedVideoUrl,
+          mediaExpired: false,
+          canRetry: false,
+        };
+        continue;
+      }
+      if (!forceRetry) {
+        continue;
+      }
+    }
+
+    if (!msg.rawMsg) {
       continue;
     }
 
@@ -882,13 +972,16 @@ async function hydrateMediaBatch(chatId, messagesBatch = [], { forceRetry = fals
         const msg = hydrated[currentIndex];
         const unwrappedRawMsg = unwrapMessage(msg.rawMsg);
         const isAudio = msg.type === 'audio';
+        const isVideo = msg.type === 'video';
         const mediaNode = isAudio
           ? unwrappedRawMsg?.message?.audioMessage
-          : unwrappedRawMsg?.message?.imageMessage;
+          : isVideo
+            ? unwrappedRawMsg?.message?.videoMessage
+            : unwrappedRawMsg?.message?.imageMessage;
 
         if (!mediaNode) {
           console.error(
-            `[MEDIA FAIL] id=${msg.id} motivo=${isAudio ? 'audioMessage' : 'imageMessage'} no encontrado tras unwrapMessage`
+            `[MEDIA FAIL] id=${msg.id} motivo=${isAudio ? 'audioMessage' : isVideo ? 'videoMessage' : 'imageMessage'} no encontrado tras unwrapMessage`
           );
           hydrated[currentIndex] = {
             ...msg,
@@ -898,7 +991,11 @@ async function hydrateMediaBatch(chatId, messagesBatch = [], { forceRetry = fals
           continue;
         }
 
-        const maxBytes = isAudio ? MAX_AUDIO_BYTES : MAX_IMAGE_BYTES;
+        const maxBytes = isVideo
+          ? MAX_VIDEO_BYTES
+          : isAudio
+            ? MAX_AUDIO_BYTES
+            : MAX_IMAGE_BYTES;
         const buffer = await safeDownloadMedia(unwrappedRawMsg, 1, maxBytes, {
           chatId,
           messageId: msg.id,
@@ -910,7 +1007,12 @@ async function hydrateMediaBatch(chatId, messagesBatch = [], { forceRetry = fals
           buffer.length <= maxBytes
         ) {
           const safeMime =
-            msg.mimetype || (isAudio ? 'audio/ogg; codecs=opus' : 'image/jpeg');
+            msg.mimetype ||
+            (isVideo
+              ? 'video/mp4'
+              : isAudio
+                ? 'audio/ogg; codecs=opus'
+                : 'image/jpeg');
           const dataUrl = persistMediaBuffer(msg.id, buffer, safeMime);
           const updated = attachMediaUrl(chatId, msg.id, dataUrl, safeMime);
           console.log(
@@ -1304,6 +1406,31 @@ async function handleIncomingWAMessages(
         },
         baseOptions
       );
+    } else if (extracted.kind === 'video') {
+      const cachedVideoUrl = normalizedMsg.key?.id
+        ? findCachedMediaUrl(normalizedMsg.key.id)
+        : null;
+
+      result = addMessage(
+        chatId,
+        {
+          id: normalizedMsg.key?.id,
+          fromMe,
+          type: 'video',
+          text: extracted.caption,
+          mediaUrl: cachedVideoUrl,
+          thumbnailUrl: extracted.thumbnailUrl || null,
+          mimetype: extracted.mimetype,
+          seconds: extracted.seconds,
+          gifPlayback: extracted.gifPlayback,
+          mediaExpired: false,
+          rawMsg: cachedVideoUrl ? null : normalizedMsg,
+          ...senderFields,
+          timestamp: messageTimestamp,
+          status: fromMe ? mapWAStatusToAck(normalizedMsg.status) || 'sent' : undefined,
+        },
+        baseOptions
+      );
     } else {
       result = addMessage(
         chatId,
@@ -1529,7 +1656,7 @@ io.on('connection', (socket) => {
     hydrateMediaInBackground(page.chatId, page.messages);
   });
 
-  socket.on('media:retry', async (payload, ack) => {
+  const handleOnDemandMediaRetry = async (payload, ack) => {
     const rawChatId = typeof payload?.chatId === 'string' ? payload.chatId.trim() : '';
     const messageId =
       typeof payload?.messageId === 'string' ? payload.messageId.trim() : '';
@@ -1558,7 +1685,9 @@ io.on('connection', (socket) => {
 
     if (
       !targetMsg ||
-      (targetMsg.type !== 'image' && targetMsg.type !== 'audio')
+      (targetMsg.type !== 'image' &&
+        targetMsg.type !== 'audio' &&
+        targetMsg.type !== 'video')
     ) {
       reply({
         ok: false,
@@ -1591,7 +1720,10 @@ io.on('connection', (socket) => {
       canRetry:
         hydrated?.canRetry !== undefined ? Boolean(hydrated.canRetry) : !mediaExpired,
     });
-  });
+  };
+
+  socket.on('media:retry', handleOnDemandMediaRetry);
+  socket.on('media:download', handleOnDemandMediaRetry);
 
   socket.on('message:send', async (payload, ack) => {
     const chatId = typeof payload?.chatId === 'string' ? payload.chatId.trim() : '';
@@ -1896,6 +2028,125 @@ io.on('connection', (socket) => {
         chatId,
         status: 'error',
         error: error.message || 'No se pudo enviar la nota de voz.',
+      });
+    }
+  });
+
+  socket.on('message:send-video', async (payload, ack) => {
+    const chatId = typeof payload?.chatId === 'string' ? payload.chatId.trim() : '';
+    const caption = typeof payload?.caption === 'string' ? payload.caption.trim() : '';
+    const clientTempId =
+      typeof payload?.clientTempId === 'string' ? payload.clientTempId : null;
+
+    const respond = (response) => {
+      socket.emit('message:ack', response);
+      socket.emit('message:sent', response);
+      if (typeof ack === 'function') {
+        ack(response);
+      }
+    };
+
+    if (!chatId) {
+      respond({
+        ok: false,
+        clientTempId,
+        chatId,
+        status: 'error',
+        error: 'Se requiere chatId válido para enviar el video.',
+      });
+      return;
+    }
+
+    if (!activeSocket || !sessionState.connected) {
+      respond({
+        ok: false,
+        clientTempId,
+        chatId,
+        status: 'error',
+        error: 'WhatsApp no está conectado actualmente.',
+      });
+      return;
+    }
+
+    const parsed = parseIncomingVideoPayload(payload?.base64Data, payload?.mimetype);
+    if (!parsed) {
+      respond({
+        ok: false,
+        clientTempId,
+        chatId,
+        status: 'error',
+        error: 'Video inválido o supera el tamaño máximo permitido (50 MB).',
+      });
+      return;
+    }
+
+    try {
+      const sentMsg = await activeSocket.sendMessage(chatId, {
+        video: parsed.buffer,
+        mimetype: parsed.mimetype || 'video/mp4',
+        caption: caption || '',
+      });
+
+      const localMessageId =
+        sentMsg?.key?.id || `local-video-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
+      if (sentMsg?.key?.id) {
+        saveRawMessage(
+          chatId,
+          sentMsg.key.id,
+          sentMsg.message || {
+            videoMessage: {
+              mimetype: parsed.mimetype,
+              caption,
+            },
+          }
+        );
+      }
+
+      const videoUrlLight = persistMediaBuffer(
+        localMessageId,
+        parsed.buffer,
+        parsed.mimetype
+      );
+
+      const saved = addMessage(chatId, {
+        id: localMessageId,
+        fromMe: true,
+        type: 'video',
+        text: caption,
+        mediaUrl: videoUrlLight,
+        mimetype: parsed.mimetype,
+        timestamp: sentMsg?.messageTimestamp ?? Date.now(),
+        status: 'sent',
+      });
+
+      const confirmation = {
+        ok: true,
+        clientTempId,
+        chatId,
+        messageId: saved.message?.id ?? null,
+        status: 'sent',
+        message: saved.message,
+        chat: saved.chat,
+      };
+      respond(confirmation);
+
+      if (saved.added) {
+        io.emit('message:new', {
+          chatId,
+          message: saved.message,
+          chat: saved.chat,
+        });
+      }
+      emitChatsUpdate();
+    } catch (error) {
+      console.error('[WhatsApp] Error al enviar video:', error.message);
+      respond({
+        ok: false,
+        clientTempId,
+        chatId,
+        status: 'error',
+        error: error.message || 'No se pudo enviar el video.',
       });
     }
   });
