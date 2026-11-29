@@ -885,23 +885,57 @@ export function upsertChats(chats = []) {
   return results;
 }
 
+function extractParticipantFromRaw(rawMsg, preferPhone = true) {
+  if (!rawMsg || typeof rawMsg !== 'object') {
+    return '';
+  }
+  const primary = normalizeJid(
+    rawMsg.key?.participant || rawMsg.participant || ''
+  );
+  const alt = normalizeJid(rawMsg.key?.participantAlt || '');
+  if (preferPhone && alt.endsWith('@s.whatsapp.net')) {
+    return alt;
+  }
+  return primary || alt;
+}
+
 /**
  * Elimina la referencia pesada rawMsg antes de serializar mensajes hacia Socket.io
- * y resuelve dinámicamente `senderName` para mensajes de otros participantes en grupos.
+ * e incluye explícitamente `senderJid` y `senderName` resuelto dinámicamente en grupos.
  */
-export function sanitizeMessageForClient(message) {
+export function sanitizeMessageForClient(message, rawChatId = null) {
   if (!message) {
     return null;
   }
-  const { rawMsg: _omitRawMsg, ...publicMessage } = message;
+  const { rawMsg, ...publicMessage } = message;
+  const chatId = rawChatId ? canonicalizeChatId(rawChatId) || rawChatId : null;
+  const rawRemote = normalizeJid(rawMsg?.key?.remoteJid || '');
+  const isGroup = Boolean(
+    chatId
+      ? String(chatId).endsWith('@g.us')
+      : rawRemote
+        ? rawRemote.endsWith('@g.us')
+        : publicMessage.senderJid
+  );
 
-  if (!publicMessage.fromMe && (publicMessage.senderJid || publicMessage.pushName)) {
-    const resolvedSender = resolveContactName(
+  if (!publicMessage.fromMe && (isGroup || publicMessage.senderJid || publicMessage.pushName)) {
+    const recoveredJid =
+      normalizeJid(publicMessage.senderJid || '') ||
+      extractParticipantFromRaw(rawMsg);
+
+    if (recoveredJid) {
+      publicMessage.senderJid = recoveredJid;
+    }
+
+    const resolvedName = resolveContactName(
       publicMessage.senderJid || '',
       publicMessage.pushName || ''
     );
-    if (resolvedSender) {
-      publicMessage.senderName = resolvedSender;
+
+    if (resolvedName) {
+      publicMessage.senderName = resolvedName;
+    } else if (isGroup) {
+      publicMessage.senderName = 'Participante';
     }
   }
 
@@ -966,7 +1000,7 @@ export function addMessage(rawChatId, messageData, options = {}) {
           messageData?.senderJid ||
             options?.waKey?.participant ||
             options?.waKey?.participantAlt ||
-            ''
+            extractParticipantFromRaw(rawMsg)
         )
       : '';
   const senderPushName =
@@ -1004,14 +1038,18 @@ export function addMessage(rawChatId, messageData, options = {}) {
 
   const duplicate = list.find((item) => item.id === normalizedMessage.id);
   if (duplicate) {
+    let updatedExisting = false;
     if (resolvedStatus && duplicate.status !== resolvedStatus) {
       duplicate.status = resolvedStatus;
+      updatedExisting = true;
     }
     if (!duplicate.senderJid && senderJid) {
       duplicate.senderJid = senderJid;
+      updatedExisting = true;
     }
     if (!duplicate.pushName && senderPushName) {
       duplicate.pushName = senderPushName;
+      updatedExisting = true;
     }
     if (
       isMedia &&
@@ -1025,10 +1063,15 @@ export function addMessage(rawChatId, messageData, options = {}) {
       }
       duplicate.mediaExpired = false;
       duplicate.rawMsg = null;
+      updatedExisting = true;
+    }
+    if (updatedExisting) {
+      scheduleCacheSave();
     }
     return {
       added: false,
-      message: sanitizeMessageForClient(duplicate),
+      updated: updatedExisting,
+      message: sanitizeMessageForClient(duplicate, chatId),
       chat: chatsMap.get(chatId) ? { ...chatsMap.get(chatId) } : null,
     };
   }
@@ -1090,7 +1133,8 @@ export function addMessage(rawChatId, messageData, options = {}) {
 
   return {
     added: true,
-    message: sanitizeMessageForClient(normalizedMessage),
+    updated: false,
+    message: sanitizeMessageForClient(normalizedMessage, chatId),
     chat: updatedChat,
   };
 }
@@ -1122,7 +1166,7 @@ export function attachMediaUrl(rawChatId, messageId, mediaUrl, mimetype = null) 
   target.mediaExpired = false;
   target.rawMsg = null;
 
-  return sanitizeMessageForClient(target);
+  return sanitizeMessageForClient(target, chatId);
 }
 
 /**
@@ -1147,7 +1191,7 @@ export function markMediaExpired(rawChatId, messageId) {
   target.mediaExpired = true;
   target.rawMsg = null;
 
-  return sanitizeMessageForClient(target);
+  return sanitizeMessageForClient(target, chatId);
 }
 
 /**
@@ -1218,7 +1262,7 @@ export function updateMessageStatus(rawChatId, messageId, status) {
 
   target.status = status;
   scheduleCacheSave();
-  return sanitizeMessageForClient(target);
+  return sanitizeMessageForClient(target, chatId);
 }
 
 function getStoredMessageCount(chatId) {
@@ -1349,7 +1393,9 @@ export function getChatMessages(rawChatId, { includeRaw = false } = {}) {
   if (!list) {
     return [];
   }
-  return list.map((msg) => (includeRaw ? { ...msg } : sanitizeMessageForClient(msg)));
+  return list.map((msg) =>
+    includeRaw ? { ...msg } : sanitizeMessageForClient(msg, chatId)
+  );
 }
 
 /**
@@ -1382,7 +1428,9 @@ export function getChatMessagesPage(
   const start = Math.max(0, end - safeLimit);
   const slice = list
     .slice(start, end)
-    .map((msg) => (includeRaw ? { ...msg } : sanitizeMessageForClient(msg)));
+    .map((msg) =>
+      includeRaw ? { ...msg } : sanitizeMessageForClient(msg, chatId)
+    );
 
   return {
     chatId,

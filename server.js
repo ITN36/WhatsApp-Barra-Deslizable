@@ -833,7 +833,7 @@ async function hydrateMediaBatch(chatId, messagesBatch = [], { forceRetry = fals
     );
   }
 
-  return hydrated.map(sanitizeMessageForClient);
+  return hydrated.map((msg) => sanitizeMessageForClient(msg, chatId));
 }
 
 async function requestOnDemandChatHistory(chatId) {
@@ -956,7 +956,11 @@ async function handleIncomingWAMessages(
     const fromMe = Boolean(normalizedMsg.key?.fromMe);
     const isGroupChat = chatId.endsWith('@g.us');
     const participantPrimary = safeNormalizeJid(
-      normalizedMsg.key?.participant || msg.key?.participant || ''
+      normalizedMsg.key?.participant ||
+        msg.key?.participant ||
+        normalizedMsg.participant ||
+        msg.participant ||
+        ''
     );
     const participantAlt = safeNormalizeJid(
       normalizedMsg.key?.participantAlt || msg.key?.participantAlt || ''
@@ -1083,6 +1087,8 @@ async function handleIncomingWAMessages(
 
     if (result.added) {
       hasChanges = true;
+      touchedChatIds.add(chatId);
+    } else if (result.updated) {
       touchedChatIds.add(chatId);
     }
 
