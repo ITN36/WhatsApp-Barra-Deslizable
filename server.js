@@ -524,6 +524,30 @@ function resolveIncomingChatId(waMessage) {
   return canonicalizeChatId(primary);
 }
 
+function extractGroupSender(msg, normalizedMsg) {
+  const candidates = [
+    normalizedMsg?.key?.participantPn,
+    msg?.key?.participantPn,
+    normalizedMsg?.key?.participantAlt,
+    msg?.key?.participantAlt,
+    normalizedMsg?.key?.participant,
+    msg?.key?.participant,
+    normalizedMsg?.participant,
+    msg?.participant,
+  ]
+    .map((value) => safeNormalizeJid(value))
+    .filter(Boolean);
+
+  const phoneJid =
+    candidates.find((jid) => jid.endsWith('@s.whatsapp.net')) || '';
+  const lidJid = candidates.find((jid) => jid.endsWith('@lid')) || '';
+
+  return {
+    senderJid: phoneJid || candidates[0] || '',
+    senderLid: lidJid,
+  };
+}
+
 function parseIncomingImagePayload(base64Data, fallbackMime = 'image/jpeg') {
   if (typeof base64Data !== 'string' || !base64Data.trim()) {
     return null;
@@ -955,24 +979,39 @@ async function handleIncomingWAMessages(
 
     const fromMe = Boolean(normalizedMsg.key?.fromMe);
     const isGroupChat = chatId.endsWith('@g.us');
-    const participantPrimary = safeNormalizeJid(
-      normalizedMsg.key?.participant ||
-        msg.key?.participant ||
-        normalizedMsg.participant ||
-        msg.participant ||
-        ''
-    );
-    const participantAlt = safeNormalizeJid(
-      normalizedMsg.key?.participantAlt || msg.key?.participantAlt || ''
-    );
-    const senderJid =
+    const { senderJid, senderLid } =
       isGroupChat && !fromMe
-        ? participantAlt.endsWith('@s.whatsapp.net')
-          ? participantAlt
-          : participantPrimary || participantAlt
-        : '';
+        ? extractGroupSender(msg, normalizedMsg)
+        : { senderJid: '', senderLid: '' };
     const senderPushName =
       normalizedMsg.pushName || msg.pushName || '';
+
+    if (
+      isGroupChat &&
+      !fromMe &&
+      senderLid &&
+      senderJid &&
+      senderLid !== senderJid &&
+      senderJid.endsWith('@s.whatsapp.net')
+    ) {
+      upsertContacts([
+        {
+          id: senderJid,
+          lid: senderLid,
+          phoneNumber: senderJid,
+          ...(senderPushName ? { notify: senderPushName } : {}),
+        },
+      ]);
+    } else if (isGroupChat && !fromMe && (senderJid || senderLid) && senderPushName) {
+      upsertContacts([
+        {
+          id: senderJid || senderLid,
+          ...(senderLid ? { lid: senderLid } : {}),
+          notify: senderPushName,
+        },
+      ]);
+    }
+
     const messageTimestamp = normalizeTimestamp(normalizedMsg.messageTimestamp, {
       fallbackNow: true,
     });
@@ -988,6 +1027,7 @@ async function handleIncomingWAMessages(
       isGroupChat && !fromMe
         ? {
             ...(senderJid ? { senderJid } : {}),
+            ...(senderLid ? { senderLid } : {}),
             ...(senderPushName ? { pushName: senderPushName } : {}),
           }
         : {};
@@ -1995,18 +2035,44 @@ async function startWhatsApp() {
         // Ignorar errores no críticos durante rehidratación tras reconexión
       });
 
-      // Sincroniza nombres reales de grupos participantes al abrir sesión
+      // Sincroniza nombres reales de grupos participantes y cruza participantes (@lid <-> phoneNumber)
       sock
         .groupFetchAllParticipating()
         .then((groups) => {
           if (sock !== activeSocket || !groups) {
             return;
           }
-          const groupEntries = Object.values(groups).map((group) => ({
+          const groupList = Object.values(groups);
+          const groupEntries = groupList.map((group) => ({
             id: group.id,
             subject: group.subject,
             name: group.subject,
           }));
+
+          const groupParticipants = [];
+          for (const group of groupList) {
+            if (!Array.isArray(group?.participants)) {
+              continue;
+            }
+            for (const p of group.participants) {
+              if (p && (p.id || p.lid || p.phoneNumber)) {
+                groupParticipants.push({
+                  id: p.id,
+                  lid: p.lid,
+                  phoneNumber: p.phoneNumber,
+                  name: p.name,
+                  notify: p.notify,
+                  verifiedName: p.verifiedName,
+                });
+              }
+            }
+          }
+
+          if (groupParticipants.length > 0) {
+            upsertContacts(normalizeIncomingContactBatch(groupParticipants));
+            refreshAllChatNames();
+          }
+
           if (groupEntries.length > 0) {
             upsertChats(groupEntries);
             emitChatsInit();

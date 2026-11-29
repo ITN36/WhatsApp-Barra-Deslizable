@@ -588,29 +588,50 @@ export function resolveChatName(rawChatId, chatOverride = null) {
 
 /**
  * Resuelve el nombre a mostrar para un participante/contacto (ej. remitente en grupos):
- * Prioriza agenda (`contact.name`) -> `verifiedName` -> `contact.notify` -> `fallbackPushName` -> número limpio.
+ * 1. contact.name (agenda)
+ * 2. contact.verifiedName (empresa verificada)
+ * 3. ~notify / ~fallbackPushName (si existe y no es fallback numérico)
+ * 4. Número formateado (+52 XXX XXX XXXX / +...)
+ * 5. ~ID últimos 6 dígitos si es @lid sin teléfono mapeado
  */
 export function resolveContactName(rawSenderJid, fallbackPushName = '') {
   const senderJid = normalizeJid(rawSenderJid);
   const canonical = senderJid ? canonicalizeChatId(senderJid) || senderJid : '';
   const contact = canonical ? getContactRecord(canonical) : null;
+  const resolvedJid =
+    (contact?.id && !String(contact.id).endsWith('@lid')
+      ? normalizeJid(contact.id)
+      : '') ||
+    canonical ||
+    senderJid;
 
-  if (contact?.name && !isFallbackName(canonical, contact.name)) {
+  if (contact?.name && !isFallbackName(resolvedJid, contact.name)) {
     return contact.name;
   }
-  if (contact?.verifiedName && !isFallbackName(canonical, contact.verifiedName)) {
+  if (contact?.verifiedName && !isFallbackName(resolvedJid, contact.verifiedName)) {
     return contact.verifiedName;
   }
-  if (contact?.notify && !isFallbackName(canonical, contact.notify)) {
-    return contact.notify;
+
+  const notifyOrPush =
+    cleanTextField(contact?.notify) || cleanTextField(fallbackPushName);
+  if (notifyOrPush && !isFallbackName(resolvedJid, notifyOrPush)) {
+    return notifyOrPush.startsWith('~') ? notifyOrPush : `~${notifyOrPush}`;
   }
 
-  const push = cleanTextField(fallbackPushName);
-  if (push && !isFallbackName(canonical, push)) {
-    return push;
+  if (resolvedJid && !resolvedJid.endsWith('@lid')) {
+    const formatted = formatCleanNumber(resolvedJid);
+    if (formatted) {
+      return formatted;
+    }
   }
 
-  return canonical ? formatCleanNumber(canonical) : '';
+  if (resolvedJid) {
+    const rawLocal = stripJidDomain(resolvedJid);
+    const suffix = rawLocal.slice(-6) || resolvedJid;
+    return `~ID ${suffix}`;
+  }
+
+  return '';
 }
 
 /**
@@ -885,18 +906,25 @@ export function upsertChats(chats = []) {
   return results;
 }
 
-function extractParticipantFromRaw(rawMsg, preferPhone = true) {
+function extractParticipantFromRaw(rawMsg) {
   if (!rawMsg || typeof rawMsg !== 'object') {
-    return '';
+    return { senderJid: '', senderLid: '' };
   }
-  const primary = normalizeJid(
-    rawMsg.key?.participant || rawMsg.participant || ''
-  );
-  const alt = normalizeJid(rawMsg.key?.participantAlt || '');
-  if (preferPhone && alt.endsWith('@s.whatsapp.net')) {
-    return alt;
-  }
-  return primary || alt;
+  const candidates = [
+    rawMsg.key?.participantPn,
+    rawMsg.key?.participantAlt,
+    rawMsg.key?.participant,
+    rawMsg.participant,
+  ]
+    .map((v) => normalizeJid(v))
+    .filter(Boolean);
+
+  const phoneJid = candidates.find((jid) => jid.endsWith('@s.whatsapp.net')) || '';
+  const lidJid = candidates.find((jid) => jid.endsWith('@lid')) || '';
+  return {
+    senderJid: phoneJid || candidates[0] || '',
+    senderLid: lidJid,
+  };
 }
 
 /**
@@ -915,20 +943,30 @@ export function sanitizeMessageForClient(message, rawChatId = null) {
       ? String(chatId).endsWith('@g.us')
       : rawRemote
         ? rawRemote.endsWith('@g.us')
-        : publicMessage.senderJid
+        : publicMessage.senderJid || publicMessage.senderLid
   );
 
-  if (!publicMessage.fromMe && (isGroup || publicMessage.senderJid || publicMessage.pushName)) {
-    const recoveredJid =
-      normalizeJid(publicMessage.senderJid || '') ||
-      extractParticipantFromRaw(rawMsg);
+  if (
+    !publicMessage.fromMe &&
+    (isGroup || publicMessage.senderJid || publicMessage.senderLid || publicMessage.pushName)
+  ) {
+    const rawParticipants = extractParticipantFromRaw(rawMsg);
+    const baseJid =
+      normalizeJid(publicMessage.senderJid || '') || rawParticipants.senderJid;
+    const baseLid =
+      normalizeJid(publicMessage.senderLid || '') || rawParticipants.senderLid;
+    const canonicalSender =
+      canonicalizeChatId(baseJid || baseLid) || baseJid || baseLid;
 
-    if (recoveredJid) {
-      publicMessage.senderJid = recoveredJid;
+    if (canonicalSender) {
+      publicMessage.senderJid = canonicalSender;
+    }
+    if (baseLid) {
+      publicMessage.senderLid = baseLid;
     }
 
     const resolvedName = resolveContactName(
-      publicMessage.senderJid || '',
+      publicMessage.senderJid || publicMessage.senderLid || '',
       publicMessage.pushName || ''
     );
 
@@ -994,15 +1032,45 @@ export function addMessage(rawChatId, messageData, options = {}) {
   const resolvedStatus =
     messageData.status || (fromMe ? 'sent' : undefined);
   const isGroup = chatId.endsWith('@g.us');
-  const senderJid =
+  const rawParticipants = extractParticipantFromRaw(rawMsg);
+  const rawSenderLid =
+    isGroup && !fromMe
+      ? normalizeJid(
+          messageData?.senderLid ||
+            (normalizeJid(options?.waKey?.participant || '').endsWith('@lid')
+              ? options?.waKey?.participant
+              : '') ||
+            rawParticipants.senderLid
+        )
+      : '';
+  const rawSenderJid =
     isGroup && !fromMe
       ? normalizeJid(
           messageData?.senderJid ||
-            options?.waKey?.participant ||
+            options?.waKey?.participantPn ||
             options?.waKey?.participantAlt ||
-            extractParticipantFromRaw(rawMsg)
+            options?.waKey?.participant ||
+            rawParticipants.senderJid
         )
       : '';
+
+  if (
+    isGroup &&
+    !fromMe &&
+    rawSenderLid &&
+    rawSenderJid &&
+    rawSenderLid !== rawSenderJid &&
+    rawSenderJid.endsWith('@s.whatsapp.net')
+  ) {
+    registerJidAlias(rawSenderLid, rawSenderJid);
+  }
+
+  const senderJid =
+    isGroup && !fromMe
+      ? canonicalizeChatId(rawSenderJid || rawSenderLid) || rawSenderJid || rawSenderLid
+      : '';
+  const senderLid =
+    isGroup && !fromMe && rawSenderLid ? rawSenderLid : '';
   const senderPushName =
     isGroup && !fromMe
       ? cleanTextField(messageData?.pushName ?? options?.pushName) || ''
@@ -1016,6 +1084,7 @@ export function addMessage(rawChatId, messageData, options = {}) {
     type,
     text,
     ...(senderJid ? { senderJid } : {}),
+    ...(senderLid ? { senderLid } : {}),
     ...(senderPushName ? { pushName: senderPushName } : {}),
     ...(isMedia
       ? {
@@ -1045,6 +1114,10 @@ export function addMessage(rawChatId, messageData, options = {}) {
     }
     if (!duplicate.senderJid && senderJid) {
       duplicate.senderJid = senderJid;
+      updatedExisting = true;
+    }
+    if (!duplicate.senderLid && senderLid) {
+      duplicate.senderLid = senderLid;
       updatedExisting = true;
     }
     if (!duplicate.pushName && senderPushName) {
@@ -1603,6 +1676,7 @@ function serializeMessageForCache(msg) {
 
   const senderFields = {
     ...(msg.senderJid ? { senderJid: msg.senderJid } : {}),
+    ...(msg.senderLid ? { senderLid: msg.senderLid } : {}),
     ...(msg.pushName ? { pushName: msg.pushName } : {}),
   };
 
@@ -1813,6 +1887,7 @@ export function loadSessionCache(filePath = DEFAULT_CACHE_FILE) {
               mediaExpired: restoredRaw ? Boolean(msg.mediaExpired) : true,
               rawMsg: restoredRaw,
               senderJid: msg.senderJid,
+              senderLid: msg.senderLid,
               pushName: msg.pushName,
               timestamp: msg.timestamp,
               status: msg.status,
@@ -1834,6 +1909,7 @@ export function loadSessionCache(filePath = DEFAULT_CACHE_FILE) {
               mediaExpired: restoredRaw ? Boolean(msg.mediaExpired) : true,
               rawMsg: restoredRaw,
               senderJid: msg.senderJid,
+              senderLid: msg.senderLid,
               pushName: msg.pushName,
               timestamp: msg.timestamp,
               status: msg.status,
@@ -1848,6 +1924,7 @@ export function loadSessionCache(filePath = DEFAULT_CACHE_FILE) {
               type: 'text',
               text: msg.text,
               senderJid: msg.senderJid,
+              senderLid: msg.senderLid,
               pushName: msg.pushName,
               timestamp: msg.timestamp,
               status: msg.status,
