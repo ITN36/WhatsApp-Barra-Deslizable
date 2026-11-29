@@ -466,9 +466,9 @@ body {
 .update-banner {
   flex-shrink: 0;
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.6rem;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0.45rem;
   padding: 0.5rem 0.85rem;
   background: rgba(0, 168, 132, 0.14);
   border-bottom: 1px solid rgba(0, 168, 132, 0.34);
@@ -480,10 +480,19 @@ body {
   display: none;
 }
 
+.update-banner-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
 .update-banner-text {
   min-width: 0;
-  flex: 1;
+  flex: 1 1 160px;
   overflow-wrap: anywhere;
+  font-weight: 500;
 }
 
 .update-banner-actions {
@@ -491,6 +500,45 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 0.35rem;
+}
+
+.update-notes-btn {
+  border: 1px solid rgba(0, 168, 132, 0.45);
+  border-radius: 7px;
+  padding: 0.28rem 0.56rem;
+  background: transparent;
+  color: var(--accent);
+  font-size: 0.76rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.update-notes-btn:hover {
+  background: rgba(0, 168, 132, 0.15);
+  border-color: var(--accent);
+}
+
+.update-notes-btn[hidden] {
+  display: none;
+}
+
+.update-banner-notes {
+  margin: 0;
+  padding: 0.45rem 0.65rem 0.45rem 1.35rem;
+  background: rgba(11, 20, 26, 0.55);
+  border: 1px solid rgba(0, 168, 132, 0.22);
+  border-radius: 7px;
+  font-size: 0.76rem;
+  line-height: 1.4;
+  color: var(--text-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+}
+
+.update-banner-notes[hidden] {
+  display: none;
 }
 
 .update-btn {

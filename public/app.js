@@ -22,6 +22,8 @@ const elements = {
   btnCheckUpdate: document.getElementById('btn-check-update'),
   updateBanner: document.getElementById('update-banner'),
   updateBannerText: document.getElementById('update-banner-text'),
+  btnToggleReleaseNotes: document.getElementById('btn-toggle-release-notes'),
+  updateBannerNotes: document.getElementById('update-banner-notes'),
   btnApplyUpdate: document.getElementById('btn-apply-update'),
   btnDismissUpdate: document.getElementById('btn-dismiss-update'),
   chatMain: document.getElementById('chat-main'),
@@ -114,6 +116,7 @@ const state = {
   manualUpdateCheck: false,
   reloadingAfterUpdate: false,
   updateDismissed: false,
+  showingInstalledNotesVersion: null,
   pendingImage: null,
   pendingVideo: null,
   chatImages: [],
@@ -2853,6 +2856,65 @@ elements.btnLogout.addEventListener('click', () => {
   socket.emit('session:logout');
 });
 
+function getSeenReleaseNotesKey(version) {
+  return `wa_seen_release_notes_${String(version || '').trim()}`;
+}
+
+function hasSeenReleaseNotes(version) {
+  if (!version) {
+    return true;
+  }
+  try {
+    return localStorage.getItem(getSeenReleaseNotesKey(version)) === '1';
+  } catch {
+    return true;
+  }
+}
+
+function markReleaseNotesSeen(version) {
+  if (!version) {
+    return;
+  }
+  try {
+    localStorage.setItem(getSeenReleaseNotesKey(version), '1');
+  } catch {
+    // Ignorar si localStorage no está disponible
+  }
+}
+
+function renderBannerReleaseNotes(notes = [], { expanded = false } = {}) {
+  if (!elements.updateBannerNotes) {
+    return;
+  }
+  const cleanNotes = Array.isArray(notes)
+    ? notes.filter((item) => typeof item === 'string' && item.trim().length > 0)
+    : [];
+  elements.updateBannerNotes.textContent = '';
+  for (const item of cleanNotes) {
+    const li = document.createElement('li');
+    li.textContent = toSafeText(item.trim());
+    elements.updateBannerNotes.appendChild(li);
+  }
+  const shouldShow = cleanNotes.length > 0 && expanded;
+  elements.updateBannerNotes.hidden = !shouldShow;
+  if (elements.btnToggleReleaseNotes) {
+    elements.btnToggleReleaseNotes.textContent = shouldShow
+      ? 'Ocultar novedades'
+      : 'Ver novedades';
+  }
+}
+
+elements.btnToggleReleaseNotes?.addEventListener('click', () => {
+  if (!elements.updateBannerNotes) {
+    return;
+  }
+  const nextVisible = elements.updateBannerNotes.hidden;
+  elements.updateBannerNotes.hidden = !nextVisible;
+  elements.btnToggleReleaseNotes.textContent = nextVisible
+    ? 'Ocultar novedades'
+    : 'Ver novedades';
+});
+
 elements.btnCheckUpdate?.addEventListener('click', () => {
   state.manualUpdateCheck = true;
   state.updateDismissed = false;
@@ -2867,11 +2929,19 @@ elements.btnApplyUpdate?.addEventListener('click', () => {
   if (elements.btnDismissUpdate) {
     elements.btnDismissUpdate.hidden = true;
   }
+  if (elements.btnToggleReleaseNotes) {
+    elements.btnToggleReleaseNotes.hidden = true;
+  }
   socket.emit('update:apply');
 });
 
 elements.btnDismissUpdate?.addEventListener('click', () => {
-  state.updateDismissed = true;
+  if (state.showingInstalledNotesVersion) {
+    markReleaseNotesSeen(state.showingInstalledNotesVersion);
+    state.showingInstalledNotesVersion = null;
+  } else {
+    state.updateDismissed = true;
+  }
   if (elements.updateBanner) {
     elements.updateBanner.hidden = true;
   }
@@ -2992,13 +3062,23 @@ socket.on('update:status', (payload) => {
   const stage = payload.stage;
 
   if (stage === 'available' && !state.updateDismissed && elements.updateBanner) {
+    state.showingInstalledNotesVersion = null;
+    const incomingNotes = Array.isArray(payload.releaseNotes)
+      ? payload.releaseNotes
+      : [];
     elements.updateBannerText.textContent = `Nueva versión v${toSafeText(
       payload.latestVersion
     )} disponible`;
+    elements.btnApplyUpdate.hidden = false;
     elements.btnApplyUpdate.disabled = false;
     elements.btnApplyUpdate.textContent = 'Actualizar';
+    if (elements.btnToggleReleaseNotes) {
+      elements.btnToggleReleaseNotes.hidden = incomingNotes.length === 0;
+    }
+    renderBannerReleaseNotes(incomingNotes, { expanded: false });
     if (elements.btnDismissUpdate) {
       elements.btnDismissUpdate.hidden = false;
+      elements.btnDismissUpdate.title = 'Más tarde';
     }
     elements.updateBanner.hidden = false;
     if (elements.btnCheckUpdate) {
@@ -3010,9 +3090,37 @@ socket.on('update:status', (payload) => {
   }
 
   if (stage === 'up_to_date') {
-    if (elements.updateBanner && !state.reloadingAfterUpdate) {
+    const installedNotes = Array.isArray(payload.currentReleaseNotes)
+      ? payload.currentReleaseNotes
+      : Array.isArray(payload.releaseNotes)
+        ? payload.releaseNotes
+        : [];
+    const shouldShowWhatsNew =
+      !state.reloadingAfterUpdate &&
+      installedNotes.length > 0 &&
+      payload.currentVersion &&
+      !hasSeenReleaseNotes(payload.currentVersion);
+
+    if (shouldShowWhatsNew && elements.updateBanner) {
+      state.showingInstalledNotesVersion = payload.currentVersion;
+      elements.updateBannerText.textContent = `🎉 Actualizado a v${toSafeText(
+        payload.currentVersion
+      )} — Novedades:`;
+      elements.btnApplyUpdate.hidden = true;
+      if (elements.btnToggleReleaseNotes) {
+        elements.btnToggleReleaseNotes.hidden = true;
+      }
+      renderBannerReleaseNotes(installedNotes, { expanded: true });
+      if (elements.btnDismissUpdate) {
+        elements.btnDismissUpdate.hidden = false;
+        elements.btnDismissUpdate.title = 'Entendido';
+      }
+      elements.updateBanner.hidden = false;
+    } else if (elements.updateBanner && !state.reloadingAfterUpdate) {
+      state.showingInstalledNotesVersion = null;
       elements.updateBanner.hidden = true;
     }
+
     if (state.manualUpdateCheck && elements.btnCheckUpdate) {
       elements.btnCheckUpdate.disabled = false;
       elements.btnCheckUpdate.textContent = 'Al día ✓';
@@ -3032,14 +3140,22 @@ socket.on('update:status', (payload) => {
     stage === 'installing_files' ||
     stage === 'installing_deps'
   ) {
+    state.showingInstalledNotesVersion = null;
     if (elements.updateBanner) {
       elements.updateBanner.hidden = false;
       elements.updateBannerText.textContent = toSafeText(
         payload.message,
         'Actualizando aplicación...'
       );
+      elements.btnApplyUpdate.hidden = false;
       elements.btnApplyUpdate.disabled = true;
       elements.btnApplyUpdate.textContent = 'Actualizando...';
+      if (elements.btnToggleReleaseNotes) {
+        elements.btnToggleReleaseNotes.hidden = true;
+      }
+      if (elements.updateBannerNotes) {
+        elements.updateBannerNotes.hidden = true;
+      }
       if (elements.btnDismissUpdate) {
         elements.btnDismissUpdate.hidden = true;
       }
@@ -3049,27 +3165,40 @@ socket.on('update:status', (payload) => {
 
   if (stage === 'restarting') {
     state.reloadingAfterUpdate = true;
+    state.showingInstalledNotesVersion = null;
     if (elements.updateBanner) {
       elements.updateBanner.hidden = false;
       elements.updateBannerText.textContent = toSafeText(
         payload.message,
         'Reiniciando para aplicar la nueva versión...'
       );
+      elements.btnApplyUpdate.hidden = false;
       elements.btnApplyUpdate.disabled = true;
       elements.btnApplyUpdate.textContent = 'Reiniciando...';
+      if (elements.btnToggleReleaseNotes) {
+        elements.btnToggleReleaseNotes.hidden = true;
+      }
+      if (elements.updateBannerNotes) {
+        elements.updateBannerNotes.hidden = true;
+      }
     }
     return;
   }
 
   if (stage === 'error') {
+    state.showingInstalledNotesVersion = null;
     if (elements.updateBanner) {
       elements.updateBanner.hidden = false;
       elements.updateBannerText.textContent = `Error al actualizar: ${toSafeText(
         payload.error,
         'intenta de nuevo'
       )}`;
+      elements.btnApplyUpdate.hidden = false;
       elements.btnApplyUpdate.disabled = false;
       elements.btnApplyUpdate.textContent = 'Reintentar';
+      if (elements.btnToggleReleaseNotes) {
+        elements.btnToggleReleaseNotes.hidden = true;
+      }
       if (elements.btnDismissUpdate) {
         elements.btnDismissUpdate.hidden = false;
       }
