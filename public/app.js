@@ -114,6 +114,17 @@ function isSafeImageDataUrl(value) {
   return typeof value === 'string' && value.startsWith('data:image/');
 }
 
+function isSafeAudioDataUrl(value) {
+  return typeof value === 'string' && value.startsWith('data:audio/');
+}
+
+function formatDuration(totalSeconds = 0) {
+  const safeSeconds = Math.max(0, Math.floor(Number(totalSeconds) || 0));
+  const mins = Math.floor(safeSeconds / 60);
+  const secs = safeSeconds % 60;
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
 function formatTime(timestamp) {
   if (!timestamp) {
     return '';
@@ -879,21 +890,32 @@ function groupConsecutiveImages(messages = []) {
 }
 
 function createMediaPlaceholderElement(msg, { compact = false } = {}) {
+  const isAudio = msg?.type === 'audio';
   const placeholder = document.createElement('div');
   placeholder.className = 'media-placeholder';
 
   const statusText = document.createElement('span');
   statusText.className = 'media-placeholder-text';
-  statusText.textContent = compact
-    ? '⚠️ Imagen'
-    : msg.mediaExpired
-      ? '⚠️ Imagen no disponible en historial'
-      : 'Imagen pendiente de descarga';
+  if (isAudio) {
+    statusText.textContent = msg.mediaExpired
+      ? '⚠️ Audio no disponible en historial'
+      : 'Audio pendiente de descarga';
+  } else {
+    statusText.textContent = compact
+      ? '⚠️ Imagen'
+      : msg.mediaExpired
+        ? '⚠️ Imagen no disponible en historial'
+        : 'Imagen pendiente de descarga';
+  }
 
   const retryBtn = document.createElement('button');
   retryBtn.type = 'button';
   retryBtn.className = 'media-retry-btn';
-  retryBtn.textContent = compact ? '🔄 Cargar' : '🔄 Cargar imagen';
+  retryBtn.textContent = isAudio
+    ? '🔄 Cargar audio'
+    : compact
+      ? '🔄 Cargar'
+      : '🔄 Cargar imagen';
   retryBtn.addEventListener('click', (event) => {
     event.stopPropagation();
     if (!state.selectedChatId || !msg.id) {
@@ -909,6 +931,33 @@ function createMediaPlaceholderElement(msg, { compact = false } = {}) {
 
   placeholder.append(statusText, retryBtn);
   return placeholder;
+}
+
+function createAudioPlayerElement(msg) {
+  const wrap = document.createElement('div');
+  wrap.className = 'message-audio-wrap';
+
+  const label = document.createElement('div');
+  label.className = 'message-audio-label';
+
+  const kindEl = document.createElement('span');
+  kindEl.textContent = msg?.ptt ? '🎤 Nota de voz' : '🎵 Audio';
+  label.appendChild(kindEl);
+
+  if (Number(msg?.seconds) > 0) {
+    const durEl = document.createElement('span');
+    durEl.textContent = formatDuration(msg.seconds);
+    label.appendChild(durEl);
+  }
+
+  const audioEl = document.createElement('audio');
+  audioEl.className = 'message-audio';
+  audioEl.controls = true;
+  audioEl.preload = 'metadata';
+  audioEl.src = msg.mediaUrl;
+
+  wrap.append(label, audioEl);
+  return wrap;
 }
 
 function renderAlbumBubble(album) {
@@ -1060,6 +1109,13 @@ function renderMessageBubble(msg) {
       textEl.className = 'message-text';
       textEl.textContent = realCaption;
       bubble.appendChild(textEl);
+    }
+  } else if (msg.type === 'audio') {
+    bubble.classList.add('has-audio', 'has-media');
+    if (isSafeAudioDataUrl(msg.mediaUrl)) {
+      bubble.appendChild(createAudioPlayerElement(msg));
+    } else {
+      bubble.appendChild(createMediaPlaceholderElement(msg));
     }
   } else {
     const textEl = document.createElement('p');
@@ -2448,75 +2504,112 @@ socket.on('chat:more-messages', ({ chatId, messages, hasMore }) => {
   prependOlderMessages(messages);
 });
 
-socket.on('message:media-updated', ({ ok, chatId, messageId, mediaUrl, isThumbnail }) => {
-  if (chatId !== state.selectedChatId || !messageId) {
-    return;
-  }
+socket.on(
+  'message:media-updated',
+  ({ ok, chatId, messageId, type, mimetype, mediaUrl, isThumbnail }) => {
+    if (chatId !== state.selectedChatId || !messageId) {
+      return;
+    }
 
-  const storedMsg = state.activeMessages.find((m) => m.id === messageId);
-  if (storedMsg && ok !== false && isSafeImageDataUrl(mediaUrl)) {
-    storedMsg.mediaUrl = mediaUrl;
-    storedMsg.isThumbnail = Boolean(isThumbnail);
-    storedMsg.mediaExpired = false;
-  }
+    const storedMsg = state.activeMessages.find((m) => m.id === messageId);
+    const isAudioMedia =
+      type === 'audio' ||
+      storedMsg?.type === 'audio' ||
+      isSafeAudioDataUrl(mediaUrl);
+    const validMediaUrl = isAudioMedia
+      ? isSafeAudioDataUrl(mediaUrl)
+      : isSafeImageDataUrl(mediaUrl);
 
-  const targetNode = findMediaContainerByMessageId(messageId);
-  const isAlbumCell = Boolean(targetNode?.classList?.contains('album-cell'));
-  const host = isAlbumCell
-    ? targetNode
-    : targetNode?.querySelector('.message-bubble') || null;
-
-  if (ok !== false && isSafeImageDataUrl(mediaUrl)) {
-    if (host) {
-      const existingImg = host.querySelector('img.message-image');
-      const placeholder = host.querySelector('.media-placeholder');
-      const captionText = storedMsg
-        ? getRealCaption(storedMsg.text)
-        : host.querySelector('.message-text')?.textContent || '';
-
-      if (!isAlbumCell) {
-        host.classList.add('has-image', 'has-media');
+    if (storedMsg && ok !== false && validMediaUrl) {
+      storedMsg.mediaUrl = mediaUrl;
+      if (mimetype) {
+        storedMsg.mimetype = mimetype;
       }
+      storedMsg.isThumbnail = isAudioMedia ? false : Boolean(isThumbnail);
+      storedMsg.mediaExpired = false;
+    }
 
-      if (existingImg) {
-        existingImg.src = mediaUrl;
-        if (!isThumbnail) {
-          existingImg.classList.remove('is-thumbnail');
+    const targetNode = findMediaContainerByMessageId(messageId);
+    const isAlbumCell = Boolean(targetNode?.classList?.contains('album-cell'));
+    const host = isAlbumCell
+      ? targetNode
+      : targetNode?.querySelector('.message-bubble') || null;
+
+    if (ok !== false && validMediaUrl) {
+      if (host) {
+        const placeholder = host.querySelector('.media-placeholder');
+
+        if (isAudioMedia) {
+          host.classList.add('has-audio', 'has-media');
+          const audioNode = createAudioPlayerElement({
+            ...(storedMsg || { id: messageId, ptt: true, seconds: 0 }),
+            mediaUrl,
+            mimetype: mimetype || storedMsg?.mimetype,
+          });
+          const existingAudioWrap = host.querySelector('.message-audio-wrap');
+          if (existingAudioWrap) {
+            existingAudioWrap.replaceWith(audioNode);
+          } else if (placeholder) {
+            placeholder.replaceWith(audioNode);
+          } else {
+            host.prepend(audioNode);
+          }
+          return;
         }
-      } else {
-        const freshImg = createBubbleImageElement(
-          mediaUrl,
-          captionText,
-          Boolean(isThumbnail),
-          messageId
-        );
-        if (placeholder) {
-          placeholder.replaceWith(freshImg);
+
+        const existingImg = host.querySelector('img.message-image');
+        const captionText = storedMsg
+          ? getRealCaption(storedMsg.text)
+          : host.querySelector('.message-text')?.textContent || '';
+
+        if (!isAlbumCell) {
+          host.classList.add('has-image', 'has-media');
+        }
+
+        if (existingImg) {
+          existingImg.src = mediaUrl;
+          if (!isThumbnail) {
+            existingImg.classList.remove('is-thumbnail');
+          }
         } else {
-          host.prepend(freshImg);
+          const freshImg = createBubbleImageElement(
+            mediaUrl,
+            captionText,
+            Boolean(isThumbnail),
+            messageId
+          );
+          if (placeholder) {
+            placeholder.replaceWith(freshImg);
+          } else {
+            host.prepend(freshImg);
+          }
         }
       }
+
+      // Reconstruye el carrusel cronológico y actualiza la imagen activa si el lightbox está abierto
+      syncLightboxGallery();
+      return;
     }
 
-    // Reconstruye el carrusel cronológico y actualiza la imagen activa si el lightbox está abierto
-    syncLightboxGallery();
-    return;
-  }
-
-  if (host) {
-    const retryBtn = host.querySelector('.media-retry-btn');
-    const statusEl = host.querySelector('.media-placeholder-text');
-    if (retryBtn) {
-      retryBtn.disabled = false;
-      retryBtn.textContent = isAlbumCell ? '🔄 Cargar' : '🔄 Cargar imagen';
+    if (host) {
+      const retryBtn = host.querySelector('.media-retry-btn');
+      const statusEl = host.querySelector('.media-placeholder-text');
+      if (retryBtn) {
+        retryBtn.disabled = false;
+        retryBtn.textContent = isAudioMedia
+          ? '🔄 Cargar audio'
+          : isAlbumCell
+            ? '🔄 Cargar'
+            : '🔄 Cargar imagen';
+      }
+      if (statusEl) {
+        statusEl.textContent = isAlbumCell
+          ? '⚠️ Reintentar'
+          : '⚠️ No se pudo descargar. Reintenta de nuevo';
+      }
     }
-    if (statusEl) {
-      statusEl.textContent = isAlbumCell
-        ? '⚠️ Reintentar'
-        : '⚠️ No se pudo descargar. Reintenta de nuevo';
-    }
   }
-});
+);
 
 socket.on('message:new', ({ chatId, message, chat }) => {
   if (chat) {
