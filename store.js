@@ -7,7 +7,7 @@ import {
 } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { jidNormalizedUser } from '@whiskeysockets/baileys';
+import { BufferJSON, jidNormalizedUser } from '@whiskeysockets/baileys';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1263,8 +1263,34 @@ export function markMediaExpired(rawChatId, messageId) {
 
   target.mediaExpired = true;
   target.rawMsg = null;
+  scheduleCacheSave();
 
   return sanitizeMessageForClient(target, chatId);
+}
+
+/**
+ * Actualiza rawMsg en memoria tras `sock.updateMediaMessage` para persistir los enlaces CDN vigentes.
+ */
+export function updateRawMessageMedia(rawChatId, messageId, updatedRawMsg) {
+  const chatId = canonicalizeChatId(rawChatId);
+  if (!chatId || !messageId || !updatedRawMsg) {
+    return null;
+  }
+
+  const list = messagesMap.get(chatId);
+  if (!list) {
+    return null;
+  }
+
+  const target = list.find((msg) => msg.id === messageId);
+  if (!target) {
+    return null;
+  }
+
+  target.rawMsg = updatedRawMsg;
+  target.mediaExpired = false;
+  scheduleCacheSave();
+  return target;
 }
 
 /**
@@ -1584,24 +1610,28 @@ export function getChatHistoryAnchor(rawChatId) {
   return null;
 }
 
-function encodeBytesField(val) {
+function toBinaryBuffer(val) {
   if (!val) {
     return undefined;
   }
   if (Buffer.isBuffer(val)) {
-    return { __b64: val.toString('base64') };
+    return val;
   }
-  if (val instanceof Uint8Array) {
-    return { __b64: Buffer.from(val).toString('base64') };
+  if (val instanceof Uint8Array || ArrayBuffer.isView(val)) {
+    return Buffer.from(val.buffer, val.byteOffset, val.byteLength);
   }
-  return undefined;
-}
-
-function decodeBytesField(val) {
   if (val && typeof val === 'object' && typeof val.__b64 === 'string') {
     return Buffer.from(val.__b64, 'base64');
   }
-  return val;
+  if (val && typeof val === 'object' && val.type === 'Buffer') {
+    if (typeof val.data === 'string') {
+      return Buffer.from(val.data, 'base64');
+    }
+    if (Array.isArray(val.data)) {
+      return Buffer.from(val.data);
+    }
+  }
+  return undefined;
 }
 
 function compactRawMsgForCache(rawMsg) {
@@ -1620,9 +1650,10 @@ function compactRawMsgForCache(rawMsg) {
     directPath: mediaNode.directPath,
     mimetype: mediaNode.mimetype,
     fileLength: mediaNode.fileLength,
-    mediaKey: encodeBytesField(mediaNode.mediaKey),
-    fileSha256: encodeBytesField(mediaNode.fileSha256),
-    fileEncSha256: encodeBytesField(mediaNode.fileEncSha256),
+    mediaKeyTimestamp: mediaNode.mediaKeyTimestamp,
+    mediaKey: toBinaryBuffer(mediaNode.mediaKey),
+    fileSha256: toBinaryBuffer(mediaNode.fileSha256),
+    fileEncSha256: toBinaryBuffer(mediaNode.fileEncSha256),
   };
 
   if (mediaField === 'imageMessage') {
@@ -1632,7 +1663,7 @@ function compactRawMsgForCache(rawMsg) {
     baseFields.ptt = Boolean(mediaNode.ptt);
   }
 
-  // Conserva únicamente metadatos livianos de descifrado (sin jpegThumbnail ni Data URLs Base64)
+  // Conserva únicamente metadatos livianos de descifrado serializables vía BufferJSON
   return {
     key: sanitizeWAKey(rawMsg.key),
     messageTimestamp: normalizeTimestamp(rawMsg.messageTimestamp, {
@@ -1661,9 +1692,10 @@ function restoreCompactRawMsg(cachedRaw) {
     message: {
       [mediaField]: {
         ...mediaNode,
-        mediaKey: decodeBytesField(mediaNode.mediaKey),
-        fileSha256: decodeBytesField(mediaNode.fileSha256),
-        fileEncSha256: decodeBytesField(mediaNode.fileEncSha256),
+        mediaKey: toBinaryBuffer(mediaNode.mediaKey) || mediaNode.mediaKey,
+        fileSha256: toBinaryBuffer(mediaNode.fileSha256) || mediaNode.fileSha256,
+        fileEncSha256:
+          toBinaryBuffer(mediaNode.fileEncSha256) || mediaNode.fileEncSha256,
       },
     },
   };
@@ -1792,7 +1824,7 @@ export function flushSessionCacheSync(filePath = activeCacheFile) {
     };
 
     const tmpPath = `${filePath}.tmp`;
-    writeFileSync(tmpPath, JSON.stringify(payload), 'utf8');
+    writeFileSync(tmpPath, JSON.stringify(payload, BufferJSON.replacer), 'utf8');
     renameSync(tmpPath, filePath);
     cacheDirty = false;
     return true;
@@ -1816,7 +1848,7 @@ export function loadSessionCache(filePath = DEFAULT_CACHE_FILE) {
 
   try {
     const raw = readFileSync(filePath, 'utf8');
-    const data = JSON.parse(raw);
+    const data = JSON.parse(raw, BufferJSON.reviver);
 
     if (Array.isArray(data?.jidAliases)) {
       for (const [alias, canonical] of data.jidAliases) {
