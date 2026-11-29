@@ -2015,3 +2015,22 @@ body {
     right: 0.4rem;
   }
 }
+
+.sidebar-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.icon-btn.is-spinning {
+  animation: spinRotate 0.9s linear infinite;
+}
+
+@keyframes spinRotate {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}

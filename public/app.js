@@ -13,6 +13,7 @@ const elements = {
   chatList: document.getElementById('chat-list'),
   chatListEmpty: document.getElementById('chat-list-empty'),
   btnToggleSound: document.getElementById('btn-toggle-sound'),
+  btnRestartConnection: document.getElementById('btn-restart-connection'),
   btnLogout: document.getElementById('btn-logout'),
   btnToggleSidebar: document.getElementById('btn-toggle-sidebar'),
   activeChatName: document.getElementById('active-chat-name'),
@@ -3144,6 +3145,31 @@ elements.btnToggleSound?.addEventListener('click', () => {
   if (next) {
     playIncomingNotificationSound();
   }
+});
+
+elements.btnRestartConnection?.addEventListener('click', () => {
+  if (elements.btnRestartConnection.disabled) {
+    return;
+  }
+  elements.btnRestartConnection.disabled = true;
+  elements.btnRestartConnection.classList.add('is-spinning');
+  setNetworkStatus('connecting', 'Reiniciando conexión...');
+  if (state.selectedChatId) {
+    elements.activeChatSubtitle.textContent = 'Reiniciando conexión...';
+  }
+
+  socket.emit('server:restart', (result) => {
+    elements.btnRestartConnection.disabled = false;
+    elements.btnRestartConnection.classList.remove('is-spinning');
+    if (result?.ok) {
+      if (state.selectedChatId) {
+        socket.emit('chat:select', state.selectedChatId);
+      }
+    } else if (state.selectedChatId) {
+      elements.activeChatSubtitle.textContent =
+        result?.error || 'Error al reiniciar la conexión.';
+    }
+  });
 });
 
 elements.btnLogout.addEventListener('click', () => {

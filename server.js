@@ -1838,6 +1838,54 @@ io.on('connection', (socket) => {
     }
   });
 
+  socket.on('server:restart', async (ack) => {
+    const reply = (res) => {
+      if (typeof ack === 'function') {
+        ack(res);
+      }
+    };
+
+    try {
+      console.log('[SERVER] Reinicio en caliente solicitado desde la interfaz...');
+      emitConnectionState('connecting');
+      io.emit('status', { connected: false, restarting: true });
+
+      // 1. Guardar estado actual de forma atómica
+      flushSessionCacheSync();
+
+      // 2. Cerrar socket de Baileys y limpiar timers/listeners
+      clearReconnectTimer();
+      isConnecting = false;
+      reconnectAttempts = 0;
+      const prevSocket = activeSocket;
+      activeSocket = null;
+      sessionState.connected = false;
+      if (prevSocket) {
+        teardownSocket(prevSocket);
+      }
+
+      // 3. Recargar y re-normalizar caché y contactos en memoria
+      clearStore();
+      const restored = loadSessionCache();
+      refreshAllChatNames();
+      console.log(
+        `[SERVER] Caché recargado tras reinicio: ${restored.chatsCount} chats, ${restored.messagesCount} mensajes, ${restored.namedContactsCount || 0} contactos.`
+      );
+
+      // 4. Re-emitir chats iniciales y arrancar WhatsApp de nuevo
+      emitChatsInit();
+      await startWhatsApp();
+
+      reply({ ok: true, restored });
+    } catch (error) {
+      console.error('[SERVER] Error en reinicio en caliente:', error?.message || error);
+      reply({
+        ok: false,
+        error: error?.message || 'No se pudo reiniciar la conexión.',
+      });
+    }
+  });
+
   socket.on('chats:load-more', (payload, ack) => {
     const offset = Number.parseInt(payload?.offset, 10) || 0;
     const limit = Number.parseInt(payload?.limit, 10) || CHATS_PAGE_SIZE;
