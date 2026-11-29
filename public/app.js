@@ -1055,30 +1055,31 @@ function createMediaPlaceholderElement(msg, { compact = false } = {}) {
 
   placeholder.appendChild(statusText);
 
-  if (!isExpired) {
-    const retryBtn = document.createElement('button');
-    retryBtn.type = 'button';
-    retryBtn.className = 'media-retry-btn';
-    retryBtn.hidden = isPending;
-    retryBtn.textContent = isAudio
+  const retryBtn = document.createElement('button');
+  retryBtn.type = 'button';
+  retryBtn.className = 'media-retry-btn';
+  retryBtn.hidden = isPending;
+  retryBtn.textContent = isExpired
+    ? '↻ Reintentar'
+    : isAudio
       ? '🔄 Cargar audio'
       : compact
         ? '🔄 Cargar'
         : '🔄 Cargar imagen';
-    retryBtn.addEventListener('click', (event) => {
-      event.stopPropagation();
-      if (!state.selectedChatId || !msg.id) {
-        return;
-      }
-      retryBtn.disabled = true;
-      retryBtn.textContent = 'Cargando...';
-      socket.emit('media:retry', {
-        chatId: state.selectedChatId,
-        messageId: msg.id,
-      });
+  retryBtn.addEventListener('click', (event) => {
+    event.stopPropagation();
+    if (!state.selectedChatId || !msg.id) {
+      return;
+    }
+    placeholder.classList.add('is-loading');
+    retryBtn.disabled = true;
+    retryBtn.textContent = 'Cargando...';
+    socket.emit('media:retry', {
+      chatId: state.selectedChatId,
+      messageId: msg.id,
     });
-    placeholder.appendChild(retryBtn);
-  }
+  });
+  placeholder.appendChild(retryBtn);
 
   return placeholder;
 }
@@ -1152,35 +1153,38 @@ function createVideoPlaceholderElement(msg) {
   const overlay = document.createElement('div');
   overlay.className = 'message-video-overlay';
 
+  const statusText = document.createElement('span');
+  statusText.className = 'media-placeholder-text video-placeholder-status';
   if (isExpired) {
-    const statusText = document.createElement('span');
-    statusText.className = 'media-placeholder-text';
     statusText.textContent = 'Archivo expirado en WhatsApp';
-    overlay.appendChild(statusText);
   } else {
-    const downloadBtn = document.createElement('button');
-    downloadBtn.type = 'button';
-    downloadBtn.className = 'media-retry-btn video-download-btn';
-    downloadBtn.textContent = formatVideoLoadButtonLabel(msg);
-    downloadBtn.addEventListener('click', (event) => {
-      event.stopPropagation();
-      if (!state.selectedChatId || !msg?.id) {
-        return;
-      }
-      wrap.classList.add('is-loading');
-      downloadBtn.disabled = true;
-      downloadBtn.textContent = 'Descargando...';
-      socket.emit('media:retry', {
-        chatId: state.selectedChatId,
-        messageId: msg.id,
-      });
-    });
-    overlay.appendChild(downloadBtn);
-
-    const statusText = document.createElement('span');
-    statusText.className = 'media-placeholder-text video-placeholder-status';
     statusText.hidden = true;
-    overlay.appendChild(statusText);
+  }
+
+  const downloadBtn = document.createElement('button');
+  downloadBtn.type = 'button';
+  downloadBtn.className = 'media-retry-btn video-download-btn';
+  downloadBtn.textContent = isExpired
+    ? '↻ Reintentar'
+    : formatVideoLoadButtonLabel(msg);
+  downloadBtn.addEventListener('click', (event) => {
+    event.stopPropagation();
+    if (!state.selectedChatId || !msg?.id) {
+      return;
+    }
+    wrap.classList.add('is-loading');
+    downloadBtn.disabled = true;
+    downloadBtn.textContent = 'Descargando...';
+    socket.emit('media:retry', {
+      chatId: state.selectedChatId,
+      messageId: msg.id,
+    });
+  });
+
+  if (isExpired) {
+    overlay.append(statusText, downloadBtn);
+  } else {
+    overlay.append(downloadBtn, statusText);
   }
 
   if (Number(msg?.seconds) > 0) {
@@ -3452,15 +3456,17 @@ socket.on(
       const statusEl = host.querySelector('.media-placeholder-text');
       const isDead = Boolean(mediaExpired) && canRetry === false;
 
-      if (isDead) {
-        if (retryBtn) {
-          retryBtn.remove();
-        }
+      if (isDead || mediaExpired) {
         if (statusEl) {
           statusEl.hidden = false;
           statusEl.textContent = isAlbumCell
             ? '⚠️ Expirado'
             : 'Archivo expirado en WhatsApp';
+        }
+        if (retryBtn) {
+          retryBtn.hidden = false;
+          retryBtn.disabled = false;
+          retryBtn.textContent = '↻ Reintentar';
         }
         return;
       }
