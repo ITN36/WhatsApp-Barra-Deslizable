@@ -3205,14 +3205,26 @@ elements.btnRestartConnection?.addEventListener('click', () => {
   }
   elements.btnRestartConnection.disabled = true;
   elements.btnRestartConnection.classList.add('is-spinning');
-  setNetworkStatus('connecting', 'Reiniciando conexión...');
+  setNetworkStatus('connecting', 'Reiniciando...');
   if (state.selectedChatId) {
-    elements.activeChatSubtitle.textContent = 'Reiniciando conexión...';
+    elements.activeChatSubtitle.textContent = 'Reiniciando...';
   }
 
-  socket.emit('server:restart', (result) => {
+  let finished = false;
+  const resetBtn = () => {
+    if (finished) {
+      return;
+    }
+    finished = true;
     elements.btnRestartConnection.disabled = false;
     elements.btnRestartConnection.classList.remove('is-spinning');
+  };
+
+  const safetyTimer = setTimeout(resetBtn, 15000);
+
+  socket.emit('server:restart', (result) => {
+    clearTimeout(safetyTimer);
+    resetBtn();
     if (result?.ok) {
       if (state.selectedChatId) {
         socket.emit('chat:select', state.selectedChatId);

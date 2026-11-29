@@ -1846,8 +1846,8 @@ io.on('connection', (socket) => {
     };
 
     try {
-      console.log('[SERVER] Reinicio en caliente solicitado desde la interfaz...');
-      emitConnectionState('connecting');
+      console.log('[SERVER] Reinicio solicitado desde la interfaz web...');
+      emitConnectionState('reconnecting');
       io.emit('status', { connected: false, restarting: true });
 
       // 1. Guardar estado actual de forma atómica
@@ -1855,7 +1855,6 @@ io.on('connection', (socket) => {
 
       // 2. Cerrar socket de Baileys y limpiar timers/listeners
       clearReconnectTimer();
-      isConnecting = false;
       reconnectAttempts = 0;
       const prevSocket = activeSocket;
       activeSocket = null;
@@ -1863,13 +1862,14 @@ io.on('connection', (socket) => {
       if (prevSocket) {
         teardownSocket(prevSocket);
       }
+      isConnecting = false;
 
       // 3. Recargar y re-normalizar caché y contactos en memoria
       clearStore();
       const restored = loadSessionCache();
       refreshAllChatNames();
       console.log(
-        `[SERVER] Caché recargado tras reinicio: ${restored.chatsCount} chats, ${restored.messagesCount} mensajes, ${restored.namedContactsCount || 0} contactos.`
+        '[SERVER] Socket cerrado y caché recargado. Reconectando a WhatsApp...'
       );
 
       // 4. Re-emitir chats iniciales y arrancar WhatsApp de nuevo
