@@ -990,6 +990,50 @@ function createAudioPlayerElement(msg) {
   return wrap;
 }
 
+function formatJidFallback(rawJid) {
+  const safe = toSafeText(rawJid).trim();
+  if (!safe) {
+    return '';
+  }
+
+  const localPart = safe.split('@')[0].split(':')[0];
+  const digits = localPart.replace(/\D/g, '');
+
+  if (safe.endsWith('@lid')) {
+    return localPart ? `~ID ${localPart.slice(-6)}` : '';
+  }
+
+  if (/^521\d{10}$/.test(digits)) {
+    const local = digits.slice(3);
+    return `+52 ${local.slice(0, 3)} ${local.slice(3, 6)} ${local.slice(6)}`;
+  }
+
+  if (/^52\d{10}$/.test(digits)) {
+    const local = digits.slice(2);
+    return `+52 ${local.slice(0, 3)} ${local.slice(3, 6)} ${local.slice(6)}`;
+  }
+
+  if (/^\d{10,15}$/.test(digits)) {
+    return `+${digits}`;
+  }
+
+  return localPart || safe;
+}
+
+function resolveMessageSenderDisplayName(msg) {
+  const resolved = toSafeText(msg?.senderName).trim();
+  if (resolved && resolved !== 'Participante') {
+    return resolved;
+  }
+
+  const push = toSafeText(msg?.pushName).trim();
+  if (push) {
+    return push.startsWith('~') ? push : `~${push}`;
+  }
+
+  return formatJidFallback(msg?.senderJid || msg?.senderLid) || 'Participante';
+}
+
 function getSenderColor(senderKey) {
   const key = toSafeText(senderKey);
   let hash = 0;
@@ -1007,15 +1051,13 @@ function createMessageSenderElement(msg) {
     return null;
   }
 
-  const displayName =
-    toSafeText(msg?.senderName).trim() ||
-    toSafeText(msg?.pushName).trim() ||
-    'Participante';
-
+  const displayName = resolveMessageSenderDisplayName(msg);
   const senderEl = document.createElement('div');
   senderEl.className = 'message-sender';
   senderEl.textContent = displayName;
-  senderEl.style.color = getSenderColor(msg?.senderJid || displayName);
+  senderEl.style.color = getSenderColor(
+    msg?.senderJid || msg?.senderLid || displayName
+  );
   return senderEl;
 }
 
@@ -1219,15 +1261,14 @@ function updateRenderedMessageSender(msg) {
   if (!msg?.id || !state.selectedChatId?.endsWith('@g.us') || msg.fromMe) {
     return;
   }
-  const displayName =
-    toSafeText(msg.senderName).trim() ||
-    toSafeText(msg.pushName).trim() ||
-    'Participante';
+  const displayName = resolveMessageSenderDisplayName(msg);
   const row = findMessageRowByIds([msg.id]);
   const senderEl = row?.querySelector('.message-sender');
   if (senderEl) {
     senderEl.textContent = displayName;
-    senderEl.style.color = getSenderColor(msg.senderJid || displayName);
+    senderEl.style.color = getSenderColor(
+      msg.senderJid || msg.senderLid || displayName
+    );
   }
 }
 
