@@ -198,43 +198,100 @@ function getRealCaption(text) {
   return trimmed && trimmed !== '📷 Imagen' ? safe : '';
 }
 
+function sortMessagesChronologically(messages = []) {
+  return messages
+    .map((msg, index) => ({ msg, index }))
+    .sort((a, b) => {
+      const timeDiff =
+        (Number(a.msg?.timestamp) || 0) - (Number(b.msg?.timestamp) || 0);
+      if (timeDiff !== 0) {
+        return timeDiff;
+      }
+      return a.index - b.index;
+    })
+    .map((entry) => entry.msg);
+}
+
 function collectChatImages() {
   const images = [];
 
   if (state.activeMessages.length > 0) {
-    for (const msg of state.activeMessages) {
-      if (msg?.type === 'image' && isSafeImageDataUrl(msg.mediaUrl)) {
-        images.push({
-          messageId: msg.id || null,
-          mediaUrl: msg.mediaUrl,
-          caption: getRealCaption(msg.text),
-          isThumbnail: Boolean(msg.isThumbnail),
-        });
+    const orderedMessages = sortMessagesChronologically(state.activeMessages);
+    const seenIds = new Set();
+
+    for (const msg of orderedMessages) {
+      if (msg?.type !== 'image' || !isSafeImageDataUrl(msg.mediaUrl)) {
+        continue;
       }
+      if (msg.id) {
+        if (seenIds.has(msg.id)) {
+          continue;
+        }
+        seenIds.add(msg.id);
+      }
+      images.push({
+        messageId: msg.id || null,
+        mediaUrl: msg.mediaUrl,
+        caption: getRealCaption(msg.text),
+        isThumbnail: Boolean(msg.isThumbnail),
+        timestamp: Number(msg.timestamp) || 0,
+      });
     }
     return images;
   }
 
-  for (const child of elements.messagesContainer.children) {
-    if (!child.classList.contains('message-row')) {
+  const imgElements = elements.messagesContainer.querySelectorAll('.message-image');
+  for (const imgEl of imgElements) {
+    if (!isSafeImageDataUrl(imgEl.src)) {
       continue;
     }
-    const imgElements = child.querySelectorAll('.message-image');
-    for (const imgEl of imgElements) {
-      if (!isSafeImageDataUrl(imgEl.src)) {
-        continue;
-      }
-      const ownerEl = imgEl.closest('[data-message-id]') || child;
-      const captionEl = child.querySelector('.message-text');
-      images.push({
-        messageId: ownerEl.dataset.messageId || null,
-        mediaUrl: imgEl.src,
-        caption: captionEl ? captionEl.textContent || '' : '',
-        isThumbnail: imgEl.classList.contains('is-thumbnail'),
-      });
-    }
+    const rowEl = imgEl.closest('.message-row');
+    const ownerEl = imgEl.closest('[data-message-id]') || rowEl;
+    const captionEl = rowEl?.querySelector('.message-text');
+    images.push({
+      messageId: imgEl.dataset.messageId || ownerEl?.dataset?.messageId || null,
+      mediaUrl: imgEl.src,
+      caption: captionEl ? captionEl.textContent || '' : '',
+      isThumbnail: imgEl.classList.contains('is-thumbnail'),
+      timestamp: 0,
+    });
   }
   return images;
+}
+
+function syncLightboxGallery() {
+  const images = collectChatImages();
+
+  if (!isImageLightboxOpen()) {
+    state.chatImages = images;
+    state.currentImageIndex = -1;
+    return;
+  }
+
+  const activeSlide = state.chatImages[state.currentImageIndex] || null;
+  const activeId = activeSlide?.messageId || null;
+  const activeUrl = activeSlide?.mediaUrl || null;
+
+  if (images.length === 0) {
+    closeImageLightbox();
+    return;
+  }
+
+  let matchedIndex = -1;
+  if (activeId) {
+    matchedIndex = images.findIndex((item) => item.messageId === activeId);
+  }
+  if (matchedIndex < 0 && activeUrl) {
+    matchedIndex = images.findIndex((item) => item.mediaUrl === activeUrl);
+  }
+
+  state.chatImages = images;
+  state.currentImageIndex =
+    matchedIndex >= 0
+      ? matchedIndex
+      : Math.min(Math.max(state.currentImageIndex, 0), images.length - 1);
+
+  renderCurrentLightboxSlide();
 }
 
 function renderCurrentLightboxSlide() {
@@ -245,7 +302,9 @@ function renderCurrentLightboxSlide() {
   }
 
   const slide = state.chatImages[state.currentImageIndex];
-  elements.lightboxImage.src = slide.mediaUrl;
+  if (elements.lightboxImage.src !== slide.mediaUrl) {
+    elements.lightboxImage.src = slide.mediaUrl;
+  }
   elements.lightboxImage.alt = slide.caption || 'Imagen ampliada';
 
   const safeCaption = toSafeText(slide.caption).trim();
@@ -729,6 +788,9 @@ function createBubbleImageElement(
 ) {
   const imgEl = document.createElement('img');
   imgEl.className = 'message-image';
+  if (messageId) {
+    imgEl.dataset.messageId = messageId;
+  }
   if (isThumbnail) {
     imgEl.classList.add('is-thumbnail');
   }
@@ -736,8 +798,8 @@ function createBubbleImageElement(
   imgEl.alt = captionText || 'Imagen de WhatsApp';
   imgEl.loading = 'lazy';
   imgEl.addEventListener('click', () => {
-    // Lee siempre imgEl.src actual para abrir la versión HD si ya se reemplazó en vivo
-    openImageLightbox(imgEl.src, captionText, messageId);
+    // Lee siempre src y messageId actuales para abrir la versión HD y el índice exacto
+    openImageLightbox(imgEl.src, captionText, imgEl.dataset.messageId || messageId);
   });
   return imgEl;
 }
@@ -844,6 +906,18 @@ function findMessageRowByIds(ids = []) {
 }
 
 function updateRenderedMessageAck(targetId, realMessageId, status) {
+  if (targetId && realMessageId && targetId !== realMessageId) {
+    const storedMsg = state.activeMessages.find((m) => m.id === targetId);
+    if (storedMsg) {
+      storedMsg.id = realMessageId;
+    }
+    for (const slide of state.chatImages) {
+      if (slide.messageId === targetId) {
+        slide.messageId = realMessageId;
+      }
+    }
+  }
+
   const row = findMessageRowByIds([targetId, realMessageId]);
   if (!row) {
     return;
@@ -851,6 +925,14 @@ function updateRenderedMessageAck(targetId, realMessageId, status) {
 
   if (realMessageId) {
     row.dataset.messageId = realMessageId;
+    const bubbleEl = row.querySelector('.message-bubble');
+    if (bubbleEl) {
+      bubbleEl.dataset.messageId = realMessageId;
+    }
+    const imgEl = row.querySelector('.message-image');
+    if (imgEl && (!imgEl.dataset.messageId || imgEl.dataset.messageId === targetId)) {
+      imgEl.dataset.messageId = realMessageId;
+    }
     state.renderedMessageIds.add(realMessageId);
   }
 
@@ -901,8 +983,9 @@ function renderMessages(messages = [], { showSyncButton = true } = {}) {
     deduped.push(msg);
   }
 
-  state.activeMessages = deduped;
-  const grouped = groupConsecutiveImages(deduped);
+  const ordered = sortMessagesChronologically(deduped);
+  state.activeMessages = ordered;
+  const grouped = groupConsecutiveImages(ordered);
 
   const fragment = document.createDocumentFragment();
   for (const entry of grouped) {
@@ -911,6 +994,7 @@ function renderMessages(messages = [], { showSyncButton = true } = {}) {
 
   elements.messagesContainer.appendChild(fragment);
   state.loadedMessagesCount = state.renderedMessageIds.size;
+  syncLightboxGallery();
   scrollMessagesToBottom(false);
 }
 
@@ -941,8 +1025,12 @@ function prependOlderMessages(olderMessages = []) {
     return;
   }
 
-  state.activeMessages = [...dedupedOlder, ...state.activeMessages];
-  const groupedOlder = groupConsecutiveImages(dedupedOlder);
+  const orderedOlder = sortMessagesChronologically(dedupedOlder);
+  state.activeMessages = sortMessagesChronologically([
+    ...orderedOlder,
+    ...state.activeMessages,
+  ]);
+  const groupedOlder = groupConsecutiveImages(orderedOlder);
 
   const fragment = document.createDocumentFragment();
   for (const entry of groupedOlder) {
@@ -955,7 +1043,8 @@ function prependOlderMessages(olderMessages = []) {
   }
 
   container.prepend(fragment);
-  state.loadedMessagesCount += dedupedOlder.length;
+  state.loadedMessagesCount += orderedOlder.length;
+  syncLightboxGallery();
 
   // Mantiene exactamente la misma posición visual sin saltos bruscos hacia arriba
   const newScrollHeight = container.scrollHeight;
@@ -976,14 +1065,19 @@ function appendMessage(msg) {
     state.renderedMessageIds.add(msg.id);
   }
 
-  state.activeMessages.push(msg);
+  state.activeMessages = sortMessagesChronologically([
+    ...state.activeMessages,
+    msg,
+  ]);
   elements.messagesContainer.appendChild(renderMessageBubble(msg));
   state.loadedMessagesCount += 1;
+  syncLightboxGallery();
   scrollMessagesToBottom(true);
 }
 
 function clearActiveChat({ notifyServer = true } = {}) {
   clearSyncFallbackTimer();
+  closeImageLightbox();
   const hadActiveChat = Boolean(state.selectedChatId);
   state.selectedChatId = null;
   state.loadedMessagesCount = 0;
@@ -1007,6 +1101,7 @@ function selectChat(chat) {
   clearSyncFallbackTimer();
   if (state.selectedChatId !== chat.id) {
     clearPendingImage();
+    closeImageLightbox();
   }
   state.selectedChatId = chat.id;
   state.loadedMessagesCount = 0;
@@ -2071,17 +2166,8 @@ socket.on('message:media-updated', ({ ok, chatId, messageId, mediaUrl, isThumbna
       }
     }
 
-    // Actualiza el carrusel del lightbox y la imagen activa si está abierto
-    const slideIndex = state.chatImages.findIndex(
-      (item) => item.messageId === messageId
-    );
-    if (slideIndex >= 0) {
-      state.chatImages[slideIndex].mediaUrl = mediaUrl;
-      state.chatImages[slideIndex].isThumbnail = Boolean(isThumbnail);
-      if (isImageLightboxOpen() && slideIndex === state.currentImageIndex) {
-        elements.lightboxImage.src = mediaUrl;
-      }
-    }
+    // Reconstruye el carrusel cronológico y actualiza la imagen activa si el lightbox está abierto
+    syncLightboxGallery();
     return;
   }
 
