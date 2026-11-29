@@ -39,6 +39,7 @@ import {
   registerJidAlias,
   sanitizeMessageForClient,
   saveChatHistoryAnchor,
+  saveMediaToCache,
   saveRawMessage,
   searchChats,
   selectRecentHistoryMessages,
@@ -46,6 +47,9 @@ import {
   updateRawMessageMedia,
   upsertChats,
   upsertContacts,
+  MEDIA_CACHE_DIR,
+  clearMediaCache,
+  ensureMediaCacheDir,
 } from './store.js';
 import {
   RESTART_EXIT_CODE,
@@ -152,6 +156,18 @@ const io = new Server(httpServer, {
 });
 
 app.use(express.static(PUBLIC_DIR));
+
+// Medios descargados persistentes (imágenes/audios) servidos desde disco local
+ensureMediaCacheDir();
+app.use(
+  '/media-cache',
+  express.static(MEDIA_CACHE_DIR, {
+    maxAge: '7d',
+    immutable: true,
+    index: false,
+    dotfiles: 'deny',
+  })
+);
 
 const sessionState = {
   connectionState: 'connecting',
@@ -895,7 +911,7 @@ async function hydrateMediaBatch(chatId, messagesBatch = [], { forceRetry = fals
         ) {
           const safeMime =
             msg.mimetype || (isAudio ? 'audio/ogg; codecs=opus' : 'image/jpeg');
-          const dataUrl = `data:${safeMime};base64,${buffer.toString('base64')}`;
+          const dataUrl = persistMediaBuffer(msg.id, buffer, safeMime);
           const updated = attachMediaUrl(chatId, msg.id, dataUrl, safeMime);
           console.log(
             `[MEDIA OK] id=${msg.id} type=${msg.type} chat=${chatId} size=${buffer.length}B`
@@ -940,6 +956,18 @@ async function hydrateMediaBatch(chatId, messagesBatch = [], { forceRetry = fals
 }
 
 const mediaHydrationInFlight = new Set();
+
+/**
+ * Guarda el buffer en media_cache/ y devuelve la URL ligera `/media-cache/<id>.<ext>`.
+ * Si el disco falla, usa Data URL como respaldo para no perder la imagen/audio en pantalla.
+ */
+function persistMediaBuffer(messageId, buffer, mimetype) {
+  const lightUrl = saveMediaToCache(messageId, buffer, mimetype);
+  if (lightUrl) {
+    return lightUrl;
+  }
+  return `data:${mimetype};base64,${buffer.toString('base64')}`;
+}
 
 /**
  * Serializa de inmediato un lote de mensajes (texto, metadatos, miniaturas y medios ya cacheados)
@@ -1205,7 +1233,11 @@ async function handleIncomingWAMessages(
           buffer.length > 0 &&
           buffer.length <= MAX_IMAGE_BYTES
         ) {
-          resolvedMediaUrl = `data:${extracted.mimetype};base64,${buffer.toString('base64')}`;
+          resolvedMediaUrl = persistMediaBuffer(
+            normalizedMsg.key?.id,
+            buffer,
+            extracted.mimetype
+          );
           rawMsgRef = null;
         }
       }
@@ -1244,7 +1276,11 @@ async function handleIncomingWAMessages(
           buffer.length > 0 &&
           buffer.length <= MAX_AUDIO_BYTES
         ) {
-          resolvedMediaUrl = `data:${extracted.mimetype};base64,${buffer.toString('base64')}`;
+          resolvedMediaUrl = persistMediaBuffer(
+            normalizedMsg.key?.id,
+            buffer,
+            extracted.mimetype
+          );
           rawMsgRef = null;
         }
       }
@@ -1700,12 +1736,16 @@ io.on('connection', (socket) => {
         );
       }
 
+      const mediaUrlLight = (sentMsg?.key?.id
+        ? saveMediaToCache(sentMsg.key.id, parsed.buffer, parsed.mimetype)
+        : null) || parsed.mediaUrl;
+
       const saved = addMessage(chatId, {
         id: sentMsg?.key?.id,
         fromMe: true,
         type: 'image',
         text: caption,
-        mediaUrl: parsed.mediaUrl,
+        mediaUrl: mediaUrlLight,
         mimetype: parsed.mimetype,
         timestamp: sentMsg?.messageTimestamp ?? Date.now(),
         status: 'sent',
@@ -1812,12 +1852,16 @@ io.on('connection', (socket) => {
         );
       }
 
+      const audioUrlLight = (sentMsg?.key?.id
+        ? saveMediaToCache(sentMsg.key.id, parsed.buffer, parsed.mimetype)
+        : null) || parsed.mediaUrl;
+
       const saved = addMessage(chatId, {
         id: sentMsg?.key?.id,
         fromMe: true,
         type: 'audio',
         text: '',
-        mediaUrl: parsed.mediaUrl,
+        mediaUrl: audioUrlLight,
         mimetype: parsed.mimetype,
         seconds,
         ptt: true,
@@ -1889,6 +1933,8 @@ io.on('connection', (socket) => {
       clearClientActiveChats();
       clearAuthState();
       deleteSessionCache();
+      clearMediaCache();
+      ensureMediaCacheDir();
 
       sessionState.connected = false;
       sessionState.loggedOut = true;
@@ -2325,6 +2371,8 @@ async function connectWhatsAppSocket() {
         );
         clearAuthState();
         deleteSessionCache();
+        clearMediaCache();
+        ensureMediaCacheDir();
         emitChatsUpdate();
         emitChatsInit();
         emitConnectionState('logged_out', {

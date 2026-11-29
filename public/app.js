@@ -128,12 +128,28 @@ function toSafeText(value, fallback = '') {
   return String(value);
 }
 
+const LOCAL_MEDIA_URL_RE = /^(?:https?:\/\/[^/]+)?\/media-cache\/[A-Za-z0-9_.-]+$/;
+
+function isLocalMediaCacheUrl(value) {
+  return typeof value === 'string' && LOCAL_MEDIA_URL_RE.test(value);
+}
+
 function isSafeImageDataUrl(value) {
-  return typeof value === 'string' && value.startsWith('data:image/');
+  return (
+    typeof value === 'string' &&
+    (value.startsWith('data:image/') ||
+      (isLocalMediaCacheUrl(value) &&
+        /\.(jpe?g|png|webp|gif|bin)$/i.test(value)))
+  );
 }
 
 function isSafeAudioDataUrl(value) {
-  return typeof value === 'string' && value.startsWith('data:audio/');
+  return (
+    typeof value === 'string' &&
+    (value.startsWith('data:audio/') ||
+      (isLocalMediaCacheUrl(value) &&
+        /\.(ogg|webm|mp3|m4a|aac|wav|bin|opus)$/i.test(value)))
+  );
 }
 
 function formatDuration(totalSeconds = 0) {

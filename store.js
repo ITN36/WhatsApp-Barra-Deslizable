@@ -1,9 +1,15 @@
 import {
+  closeSync,
   existsSync,
+  fsyncSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
   writeFileSync,
+  writeSync,
 } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -18,6 +24,127 @@ export const MESSAGES_PAGE_SIZE = 30;
 export const CACHE_MAX_MESSAGES_PER_CHAT = 50;
 export const CACHE_SAVE_DEBOUNCE_MS = 5000;
 export const DEFAULT_CACHE_FILE = path.join(__dirname, 'session_cache.json');
+export const MEDIA_CACHE_DIR = path.join(__dirname, 'media_cache');
+export const MEDIA_CACHE_URL_PREFIX = '/media-cache/';
+
+const MEDIA_EXTENSIONS = {
+  'image/jpeg': 'jpg',
+  'image/jpg': 'jpg',
+  'image/png': 'png',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+  'audio/ogg': 'ogg',
+  'audio/webm': 'webm',
+  'audio/mpeg': 'mp3',
+  'audio/mp4': 'm4a',
+  'audio/aac': 'aac',
+  'audio/wav': 'wav',
+};
+
+/**
+ * Crea `media_cache/` si no existe y devuelve su ruta absoluta.
+ */
+export function ensureMediaCacheDir() {
+  try {
+    mkdirSync(MEDIA_CACHE_DIR, { recursive: true });
+  } catch (error) {
+    console.error('[MediaCache] No se pudo crear media_cache/:', error.message);
+  }
+  return MEDIA_CACHE_DIR;
+}
+
+function safeMediaFileStem(messageId) {
+  return String(messageId || '')
+    .replace(/[^A-Za-z0-9_-]/g, '_')
+    .slice(0, 120);
+}
+
+function mediaExtensionForMime(mimetype) {
+  const base = String(mimetype || '').split(';')[0].trim().toLowerCase();
+  if (MEDIA_EXTENSIONS[base]) {
+    return MEDIA_EXTENSIONS[base];
+  }
+  const sub = base.split('/')[1];
+  return sub ? sub.replace(/[^a-z0-9]/g, '').slice(0, 5) || 'bin' : 'bin';
+}
+
+/**
+ * Guarda un Buffer descargado en `media_cache/<id>.<ext>` (escritura atómica) y devuelve la URL ligera.
+ */
+export function saveMediaToCache(messageId, buffer, mimetype) {
+  const stem = safeMediaFileStem(messageId);
+  if (!stem || !Buffer.isBuffer(buffer) || buffer.length === 0) {
+    return null;
+  }
+
+  const fileName = `${stem}.${mediaExtensionForMime(mimetype)}`;
+  const filePath = path.join(MEDIA_CACHE_DIR, fileName);
+  const tmpPath = `${filePath}.tmp`;
+
+  try {
+    ensureMediaCacheDir();
+    writeFileSync(tmpPath, buffer);
+    renameSync(tmpPath, filePath);
+    return `${MEDIA_CACHE_URL_PREFIX}${fileName}`;
+  } catch (error) {
+    console.error('[MediaCache] No se pudo guardar el archivo:', error.message);
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch {
+      // Ignorar errores de limpieza
+    }
+    return null;
+  }
+}
+
+/**
+ * Busca en disco un medio previamente descargado para el mensaje indicado.
+ */
+export function findCachedMediaUrl(messageId) {
+  const stem = safeMediaFileStem(messageId);
+  if (!stem) {
+    return null;
+  }
+  try {
+    if (!existsSync(MEDIA_CACHE_DIR)) {
+      return null;
+    }
+    const match = readdirSync(MEDIA_CACHE_DIR).find(
+      (name) =>
+        !name.endsWith('.tmp') &&
+        name.slice(0, name.lastIndexOf('.')) === stem
+    );
+    return match ? `${MEDIA_CACHE_URL_PREFIX}${match}` : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Elimina por completo `media_cache/` (por ejemplo al cerrar sesión).
+ */
+export function clearMediaCache() {
+  try {
+    rmSync(MEDIA_CACHE_DIR, { recursive: true, force: true });
+  } catch (error) {
+    console.error('[MediaCache] No se pudo limpiar media_cache/:', error.message);
+  }
+}
+
+/**
+ * Escritura atómica: escribe en `<archivo>.tmp`, fuerza fsync y luego `renameSync` al destino final.
+ */
+function writeFileAtomicSync(filePath, content) {
+  const tmpPath = `${filePath}.tmp`;
+  const fd = openSync(tmpPath, 'w');
+  try {
+    writeSync(fd, content, 0, 'utf8');
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  renameSync(tmpPath, filePath);
+}
 
 const chatsMap = new Map();
 const messagesMap = new Map();
@@ -1701,6 +1828,24 @@ function restoreCompactRawMsg(cachedRaw) {
   };
 }
 
+function resolveCachedMediaUrl(cachedMsg) {
+  const stored = cachedMsg?.mediaUrl;
+  if (typeof stored === 'string' && stored.startsWith(MEDIA_CACHE_URL_PREFIX)) {
+    const fileName = path.basename(stored);
+    if (existsSync(path.join(MEDIA_CACHE_DIR, fileName))) {
+      return stored;
+    }
+  }
+  return findCachedMediaUrl(cachedMsg?.id);
+}
+
+function lightweightMediaUrl(msg) {
+  return typeof msg?.mediaUrl === 'string' &&
+    msg.mediaUrl.startsWith(MEDIA_CACHE_URL_PREFIX)
+    ? { mediaUrl: msg.mediaUrl }
+    : {};
+}
+
 function serializeMessageForCache(msg) {
   if (!msg) {
     return null;
@@ -1722,6 +1867,7 @@ function serializeMessageForCache(msg) {
       mimetype: msg.mimetype || 'image/jpeg',
       timestamp: msg.timestamp,
       mediaExpired: Boolean(msg.mediaExpired),
+      ...lightweightMediaUrl(msg),
       ...senderFields,
       ...(msg.status ? { status: msg.status } : {}),
       ...(compactRaw ? { rawMsg: compactRaw } : {}),
@@ -1740,6 +1886,7 @@ function serializeMessageForCache(msg) {
       ptt: Boolean(msg.ptt),
       timestamp: msg.timestamp,
       mediaExpired: Boolean(msg.mediaExpired),
+      ...lightweightMediaUrl(msg),
       ...senderFields,
       ...(msg.status ? { status: msg.status } : {}),
       ...(compactRaw ? { rawMsg: compactRaw } : {}),
@@ -1798,6 +1945,7 @@ export function flushSessionCacheSync(filePath = activeCacheFile) {
             (item.type === 'text' ||
               item.type === 'audio' ||
               item.rawMsg ||
+              item.mediaUrl ||
               item.text ||
               item.mediaExpired)
         );
@@ -1823,9 +1971,7 @@ export function flushSessionCacheSync(filePath = activeCacheFile) {
       messages: serializedMessages,
     };
 
-    const tmpPath = `${filePath}.tmp`;
-    writeFileSync(tmpPath, JSON.stringify(payload, BufferJSON.replacer), 'utf8');
-    renameSync(tmpPath, filePath);
+    writeFileAtomicSync(filePath, JSON.stringify(payload, BufferJSON.replacer));
     cacheDirty = false;
     return true;
   } catch (error) {
@@ -1839,7 +1985,8 @@ export function flushSessionCacheSync(filePath = activeCacheFile) {
  */
 export function loadSessionCache(filePath = DEFAULT_CACHE_FILE) {
   activeCacheFile = filePath;
-  if (!existsSync(filePath)) {
+  const tmpFallback = `${filePath}.tmp`;
+  if (!existsSync(filePath) && !existsSync(tmpFallback)) {
     return { loaded: false, chatsCount: 0, messagesCount: 0 };
   }
 
@@ -1847,8 +1994,23 @@ export function loadSessionCache(filePath = DEFAULT_CACHE_FILE) {
   let loadedMessagesCount = 0;
 
   try {
-    const raw = readFileSync(filePath, 'utf8');
-    const data = JSON.parse(raw, BufferJSON.reviver);
+    let data = null;
+    for (const candidate of [filePath, tmpFallback]) {
+      if (!existsSync(candidate)) {
+        continue;
+      }
+      try {
+        data = JSON.parse(readFileSync(candidate, 'utf8'), BufferJSON.reviver);
+        break;
+      } catch (parseError) {
+        console.warn(
+          `[Cache] ${path.basename(candidate)} ilegible (${parseError.message}). Probando respaldo...`
+        );
+      }
+    }
+    if (!data) {
+      throw new Error('No hay un session_cache.json válido');
+    }
 
     if (Array.isArray(data?.jidAliases)) {
       for (const [alias, canonical] of data.jidAliases) {
@@ -1908,16 +2070,21 @@ export function loadSessionCache(filePath = DEFAULT_CACHE_FILE) {
           }
           if (msg.type === 'image') {
             const restoredRaw = restoreCompactRawMsg(msg.rawMsg);
+            const cachedMediaUrl = resolveCachedMediaUrl(msg);
             const saved = addMessage(chatId, {
               id: msg.id,
               fromMe: msg.fromMe,
               type: 'image',
               text: msg.text || '',
-              mediaUrl: null,
+              mediaUrl: cachedMediaUrl,
               mimetype: msg.mimetype || 'image/jpeg',
               isThumbnail: false,
-              mediaExpired: restoredRaw ? Boolean(msg.mediaExpired) : true,
-              rawMsg: restoredRaw,
+              mediaExpired: cachedMediaUrl
+                ? false
+                : restoredRaw
+                  ? Boolean(msg.mediaExpired)
+                  : true,
+              rawMsg: cachedMediaUrl ? null : restoredRaw,
               senderJid: msg.senderJid,
               senderLid: msg.senderLid,
               pushName: msg.pushName,
@@ -1929,17 +2096,22 @@ export function loadSessionCache(filePath = DEFAULT_CACHE_FILE) {
             }
           } else if (msg.type === 'audio') {
             const restoredRaw = restoreCompactRawMsg(msg.rawMsg);
+            const cachedMediaUrl = resolveCachedMediaUrl(msg);
             const saved = addMessage(chatId, {
               id: msg.id,
               fromMe: msg.fromMe,
               type: 'audio',
               text: '',
-              mediaUrl: null,
+              mediaUrl: cachedMediaUrl,
               mimetype: msg.mimetype || 'audio/ogg; codecs=opus',
               seconds: Number(msg.seconds) || 0,
               ptt: Boolean(msg.ptt),
-              mediaExpired: restoredRaw ? Boolean(msg.mediaExpired) : true,
-              rawMsg: restoredRaw,
+              mediaExpired: cachedMediaUrl
+                ? false
+                : restoredRaw
+                  ? Boolean(msg.mediaExpired)
+                  : true,
+              rawMsg: cachedMediaUrl ? null : restoredRaw,
               senderJid: msg.senderJid,
               senderLid: msg.senderLid,
               pushName: msg.pushName,

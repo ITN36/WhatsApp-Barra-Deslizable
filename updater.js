@@ -28,6 +28,7 @@ const PROTECTED_ENTRIES = new Set([
   'auth_info_baileys',
   'session_cache.json',
   'session_cache.json.tmp',
+  'media_cache',
   'runtime',
   'node_modules',
   '.git',
