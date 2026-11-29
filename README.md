@@ -179,7 +179,10 @@ Remove-Item "$env:LOCALAPPDATA\WhatsAppLocal" -Recurse -Force -ErrorAction Silen
 | **Auto-colapso inteligente** | En ventanas estrechas (`<= 650px`), al abrir una conversación la barra lateral se oculta automáticamente para dar el 100% del ancho al chat. |
 | **Enviar mensaje / salto de línea** | `Enter` envía el mensaje (o imagen/video en vista previa); `Shift + Enter` inserta un salto de línea. |
 | **Enviar imágenes o videos** | Botón de clip junto al cuadro de texto, arrastra y suelta (*Drag & Drop*) desde tu computadora o pega imágenes con `Ctrl + V` directo en el input. |
-| **Enviar notas de voz** | Botón de micrófono junto al cuadro de texto para grabar con temporizador, cancelar o enviar directo. |
+| **Responder / citar mensajes** | Pasa el cursor sobre cualquier mensaje y haz clic en `↩` para citarlo; haz clic en una tarjeta citada para saltar al mensaje original. |
+| **Enviar notas de voz** | Botón de micrófono junto al cuadro de texto para grabar con temporizador, cancelar o enviar (convertido automáticamente a Ogg/Opus). |
+| **Sonido de notificación** | Botón `🔔` / `🔕` en la cabecera del panel lateral para activar o silenciar las alertas sonoras. |
+| **Reiniciar conexión** | Botón `🔄` en la cabecera del panel lateral para reiniciar el socket y recargar el caché sin cerrar el servidor. |
 | **Descargar o reintentar medios** | Los videos muestran su miniatura y duración para descargarse al hacer clic (`▶ Cargar video`); cualquier medio con error temporal incluye botón `↻ Reintentar`. |
 | **Visor de galería (Zoom / Pan)** | Haz clic en cualquier imagen para abrir el carrusel cronológico. Usa `←` / `→` para navegar, rueda del ratón o `+` / `−` / `0` para zoom (`1x`–`4x`), doble clic (`1x` ↔ `2.5x`) y arrastra con el cursor cuando esté ampliada. |
 | **Cerrar sesión limpia** | Botón de salida en el panel lateral: desvincula el dispositivo, limpia memoria RAM, `media_cache/`, `auth_info_baileys/` y `session_cache.json` para generar un nuevo QR. |

@@ -2,6 +2,17 @@
 
 Todos los cambios relevantes de **WhatsApp Barra Deslizable** se documentan en este archivo.
 
+## [1.3.0] - 2026-11-29
+
+### Agregado
+- **Responder / citar mensajes:** botón `↩` al pasar el cursor sobre cualquier burbuja, barra de vista previa sobre el input (con `Escape` / `✕` para cancelar), tarjeta `.quoted-message` con salto suave y resaltado al mensaje original, y envío con `{ quoted }` hacia WhatsApp móvil (con reconstrucción de respaldo si falta `rawMsg`).
+- **Transcodificación portátil a Ogg/Opus (`ffmpeg-static`):** las notas de voz grabadas en Chrome/Brave (`audio/webm; codecs=opus`) se convierten automáticamente a contenedor Ogg/Opus real (`OggS`) antes de enviarse, garantizando reproducción en WhatsApp Android/iOS sin requerir FFmpeg instalado en el sistema.
+- **Sonido de notificación (Web Audio API):** doble chime suave al recibir mensajes entrantes en segundo plano o en otro chat, con botón `🔔` / `🔕` en la cabecera lateral y preferencia persistida en `localStorage`.
+- **Reinicio seguro en caliente (`🔄`):** botón en la cabecera lateral que guarda `session_cache.json`, cierra limpiamente el socket de Baileys, recarga el caché en memoria y reconecta sin matar el proceso de Node.
+
+### Corregido
+- **Progresión monotónica de estados ACK:** rango estricto `{ error: 0, pending: 1, sent: 2, delivered: 3, read: 4 }` en `store.js` y `public/app.js` para evitar que ecos `append` o `messages.update` regresen una palomita `✓` a `⏳`.
+
 ## [1.2.0] - 2026-11-29
 
 ### Agregado
