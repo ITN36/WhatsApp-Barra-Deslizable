@@ -1838,7 +1838,8 @@ io.on('connection', (socket) => {
     }
   });
 
-  socket.on('server:restart', async (ack) => {
+  socket.on('server:restart', async (payloadOrAck, maybeAck) => {
+    const ack = typeof payloadOrAck === 'function' ? payloadOrAck : maybeAck;
     const reply = (res) => {
       if (typeof ack === 'function') {
         ack(res);

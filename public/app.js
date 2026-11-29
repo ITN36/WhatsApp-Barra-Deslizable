@@ -3199,15 +3199,18 @@ elements.btnToggleSound?.addEventListener('click', () => {
   }
 });
 
-elements.btnRestartConnection?.addEventListener('click', () => {
-  if (elements.btnRestartConnection.disabled) {
+document.addEventListener('click', (event) => {
+  const restartBtn = event.target?.closest?.('#btn-restart-connection');
+  if (!restartBtn || restartBtn.disabled) {
     return;
   }
-  elements.btnRestartConnection.disabled = true;
-  elements.btnRestartConnection.classList.add('is-spinning');
-  setNetworkStatus('connecting', 'Reiniciando...');
+
+  console.log('[UI] Clic en Reiniciar conexión');
+  restartBtn.disabled = true;
+  restartBtn.classList.add('is-spinning');
+  updateNetworkStatusPill('reconnecting', 'Reiniciando conexión...');
   if (state.selectedChatId) {
-    elements.activeChatSubtitle.textContent = 'Reiniciando...';
+    elements.activeChatSubtitle.textContent = 'Reiniciando conexión...';
   }
 
   let finished = false;
@@ -3216,13 +3219,13 @@ elements.btnRestartConnection?.addEventListener('click', () => {
       return;
     }
     finished = true;
-    elements.btnRestartConnection.disabled = false;
-    elements.btnRestartConnection.classList.remove('is-spinning');
+    restartBtn.disabled = false;
+    restartBtn.classList.remove('is-spinning');
   };
 
   const safetyTimer = setTimeout(resetBtn, 15000);
 
-  socket.emit('server:restart', (result) => {
+  socket.emit('server:restart', {}, (result) => {
     clearTimeout(safetyTimer);
     resetBtn();
     if (result?.ok) {
