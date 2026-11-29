@@ -35,7 +35,12 @@ const elements = {
   btnAttachImage: document.getElementById('btn-attach-image'),
   messageForm: document.getElementById('message-form'),
   messageInput: document.getElementById('message-input'),
+  btnRecordAudio: document.getElementById('btn-record-audio'),
   btnSend: document.getElementById('btn-send'),
+  voiceRecordingBar: document.getElementById('voice-recording-bar'),
+  recordingTimer: document.getElementById('recording-timer'),
+  btnCancelRecording: document.getElementById('btn-cancel-recording'),
+  btnSendRecording: document.getElementById('btn-send-recording'),
   imageLightbox: document.getElementById('image-lightbox'),
   lightboxCounter: document.getElementById('lightbox-counter'),
   btnLightboxZoomOut: document.getElementById('btn-lightbox-zoom-out'),
@@ -50,6 +55,7 @@ const elements = {
 };
 
 const MAX_CLIENT_IMAGE_BYTES = 12 * 1024 * 1024;
+const MAX_CLIENT_AUDIO_BYTES = 16 * 1024 * 1024;
 const ALBUM_GROUP_WINDOW_MS = 30000;
 const CHATS_PAGE_SIZE = 15;
 const LIGHTBOX_ZOOM_MIN = 1;
@@ -157,9 +163,13 @@ function setComposerEnabled(enabled) {
   if (elements.btnAttachImage) {
     elements.btnAttachImage.disabled = !enabled;
   }
+  if (elements.btnRecordAudio) {
+    elements.btnRecordAudio.disabled = !enabled;
+  }
   if (!enabled) {
     clearPendingImage();
     resetDropZone();
+    finishVoiceRecording('cancel');
   }
 }
 
@@ -1373,6 +1383,7 @@ function selectChat(chat) {
   if (state.selectedChatId !== chat.id) {
     clearPendingImage();
     closeImageLightbox();
+    finishVoiceRecording('cancel');
   }
   state.selectedChatId = chat.id;
   state.loadedMessagesCount = 0;
@@ -1680,6 +1691,12 @@ function handleGlobalKeydown(event) {
   }
 
   if (event.key === 'Escape') {
+    if (isVoiceRecordingActive()) {
+      event.preventDefault();
+      finishVoiceRecording('cancel');
+      return;
+    }
+
     if (state.selectedChatId) {
       event.preventDefault();
       clearActiveChat({ notifyServer: true });
@@ -1880,6 +1897,291 @@ function submitMessage() {
   autoResizeMessageInput();
   elements.messageInput.focus();
 }
+
+const AUDIO_MIME_CANDIDATES = [
+  'audio/ogg; codecs=opus',
+  'audio/webm; codecs=opus',
+  'audio/webm',
+];
+
+const voiceRecorder = {
+  mediaRecorder: null,
+  stream: null,
+  chunks: [],
+  mimeType: 'audio/ogg; codecs=opus',
+  startedAt: 0,
+  timerInterval: null,
+  action: null,
+  activeChatId: null,
+  starting: false,
+};
+
+function isVoiceRecordingActive() {
+  return Boolean(voiceRecorder.mediaRecorder || voiceRecorder.starting);
+}
+
+function pickSupportedAudioMimeType() {
+  if (
+    typeof MediaRecorder === 'undefined' ||
+    typeof MediaRecorder.isTypeSupported !== 'function'
+  ) {
+    return '';
+  }
+  for (const candidate of AUDIO_MIME_CANDIDATES) {
+    if (MediaRecorder.isTypeSupported(candidate)) {
+      return candidate;
+    }
+  }
+  return '';
+}
+
+function setRecordingUiActive(active) {
+  if (elements.messageForm) {
+    elements.messageForm.classList.toggle('is-recording', active);
+  }
+  if (elements.voiceRecordingBar) {
+    elements.voiceRecordingBar.hidden = !active;
+  }
+  if (elements.btnSendRecording) {
+    elements.btnSendRecording.disabled = !active;
+  }
+  if (!active && elements.recordingTimer) {
+    elements.recordingTimer.textContent = '0:00';
+  }
+}
+
+function cleanupVoiceRecorder() {
+  if (voiceRecorder.timerInterval) {
+    clearInterval(voiceRecorder.timerInterval);
+    voiceRecorder.timerInterval = null;
+  }
+  if (voiceRecorder.stream) {
+    try {
+      voiceRecorder.stream.getTracks().forEach((track) => track.stop());
+    } catch {
+      // Ignorar errores al liberar pistas del micrófono
+    }
+  }
+  voiceRecorder.mediaRecorder = null;
+  voiceRecorder.stream = null;
+  voiceRecorder.chunks = [];
+  voiceRecorder.startedAt = 0;
+  voiceRecorder.action = null;
+  voiceRecorder.activeChatId = null;
+  voiceRecorder.starting = false;
+  setRecordingUiActive(false);
+}
+
+function emitRecordedAudioBlob(blob, mimeType, durationSeconds, targetChatId) {
+  if (!blob || blob.size === 0 || !targetChatId || !state.connected) {
+    return;
+  }
+  if (blob.size > MAX_CLIENT_AUDIO_BYTES) {
+    elements.activeChatSubtitle.textContent =
+      'La nota de voz supera el límite de 16 MB.';
+    return;
+  }
+
+  const reader = new FileReader();
+  reader.onload = () => {
+    const dataUrl = typeof reader.result === 'string' ? reader.result : '';
+    if (!isSafeAudioDataUrl(dataUrl)) {
+      return;
+    }
+
+    const base64Index = dataUrl.indexOf(',');
+    const base64Data = base64Index >= 0 ? dataUrl.slice(base64Index + 1) : '';
+    if (!base64Data) {
+      return;
+    }
+
+    const clientTempId = `tmp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
+    if (state.selectedChatId === targetChatId) {
+      appendMessage({
+        id: clientTempId,
+        fromMe: true,
+        type: 'audio',
+        text: '',
+        mediaUrl: dataUrl,
+        mimetype: mimeType,
+        seconds: durationSeconds,
+        ptt: true,
+        timestamp: Date.now(),
+        status: 'pending',
+      });
+    }
+
+    socket.emit('message:send-audio', {
+      chatId: targetChatId,
+      base64Data,
+      mimetype: mimeType,
+      seconds: durationSeconds,
+      clientTempId,
+    });
+  };
+  reader.readAsDataURL(blob);
+}
+
+async function startVoiceRecording() {
+  if (!state.selectedChatId || !state.connected || isVoiceRecordingActive()) {
+    return;
+  }
+
+  if (
+    !navigator.mediaDevices?.getUserMedia ||
+    typeof MediaRecorder === 'undefined'
+  ) {
+    elements.activeChatSubtitle.textContent =
+      'Tu navegador no soporta grabación de notas de voz.';
+    return;
+  }
+
+  const targetChatId = state.selectedChatId;
+  voiceRecorder.starting = true;
+  if (elements.btnRecordAudio) {
+    elements.btnRecordAudio.disabled = true;
+  }
+
+  let stream = null;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch (error) {
+    voiceRecorder.starting = false;
+    if (elements.btnRecordAudio) {
+      elements.btnRecordAudio.disabled = !(state.selectedChatId && state.connected);
+    }
+    const errName = error?.name || '';
+    if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
+      elements.activeChatSubtitle.textContent =
+        'Permiso de micrófono denegado.';
+    } else if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
+      elements.activeChatSubtitle.textContent =
+        'No se encontró ningún micrófono disponible.';
+    } else {
+      elements.activeChatSubtitle.textContent =
+        'No se pudo iniciar la grabación de audio.';
+    }
+    return;
+  }
+
+  // Si el usuario cambió de chat o se desconectó mientras aceptaba el permiso
+  if (!state.connected || state.selectedChatId !== targetChatId) {
+    stream.getTracks().forEach((track) => track.stop());
+    voiceRecorder.starting = false;
+    if (elements.btnRecordAudio) {
+      elements.btnRecordAudio.disabled = !(state.selectedChatId && state.connected);
+    }
+    return;
+  }
+
+  const selectedMime = pickSupportedAudioMimeType();
+  let recorder;
+  try {
+    recorder = selectedMime
+      ? new MediaRecorder(stream, { mimeType: selectedMime })
+      : new MediaRecorder(stream);
+  } catch {
+    stream.getTracks().forEach((track) => track.stop());
+    voiceRecorder.starting = false;
+    elements.activeChatSubtitle.textContent =
+      'No se pudo inicializar el grabador de audio.';
+    return;
+  }
+
+  voiceRecorder.starting = false;
+  voiceRecorder.stream = stream;
+  voiceRecorder.mediaRecorder = recorder;
+  voiceRecorder.chunks = [];
+  voiceRecorder.mimeType =
+    recorder.mimeType || selectedMime || 'audio/ogg; codecs=opus';
+  voiceRecorder.startedAt = Date.now();
+  voiceRecorder.action = null;
+  voiceRecorder.activeChatId = targetChatId;
+
+  if (elements.btnRecordAudio) {
+    elements.btnRecordAudio.disabled = false;
+  }
+
+  recorder.ondataavailable = (event) => {
+    if (event.data && event.data.size > 0) {
+      voiceRecorder.chunks.push(event.data);
+    }
+  };
+
+  recorder.onstop = () => {
+    const action = voiceRecorder.action;
+    const chatId = voiceRecorder.activeChatId;
+    const chunks = voiceRecorder.chunks.slice();
+    const mimeType =
+      recorder.mimeType || voiceRecorder.mimeType || 'audio/ogg; codecs=opus';
+    const elapsedSeconds = Math.max(
+      1,
+      Math.round((Date.now() - voiceRecorder.startedAt) / 1000)
+    );
+
+    cleanupVoiceRecorder();
+
+    if (action !== 'send' || chunks.length === 0 || !chatId) {
+      return;
+    }
+
+    const blob = new Blob(chunks, { type: mimeType });
+    emitRecordedAudioBlob(blob, mimeType, elapsedSeconds, chatId);
+  };
+
+  setRecordingUiActive(true);
+  if (elements.recordingTimer) {
+    elements.recordingTimer.textContent = '0:00';
+  }
+  voiceRecorder.timerInterval = setInterval(() => {
+    if (!elements.recordingTimer || !voiceRecorder.startedAt) {
+      return;
+    }
+    const elapsed = Math.floor((Date.now() - voiceRecorder.startedAt) / 1000);
+    elements.recordingTimer.textContent = formatDuration(elapsed);
+  }, 500);
+
+  recorder.start();
+}
+
+function finishVoiceRecording(action) {
+  const recorder = voiceRecorder.mediaRecorder;
+  if (!recorder) {
+    if (voiceRecorder.stream || voiceRecorder.starting) {
+      cleanupVoiceRecorder();
+    }
+    return;
+  }
+
+  voiceRecorder.action = action;
+  if (elements.btnSendRecording) {
+    elements.btnSendRecording.disabled = true;
+  }
+
+  if (recorder.state !== 'inactive') {
+    try {
+      recorder.stop();
+      return;
+    } catch {
+      // Continuar con limpieza segura si stop() falla
+    }
+  }
+  cleanupVoiceRecorder();
+}
+
+elements.btnRecordAudio?.addEventListener('click', () => {
+  startVoiceRecording();
+});
+
+elements.btnCancelRecording?.addEventListener('click', () => {
+  finishVoiceRecording('cancel');
+  elements.messageInput.focus();
+});
+
+elements.btnSendRecording?.addEventListener('click', () => {
+  finishVoiceRecording('send');
+});
 
 elements.btnAttachImage?.addEventListener('click', () => {
   if (!state.selectedChatId || !state.connected) {

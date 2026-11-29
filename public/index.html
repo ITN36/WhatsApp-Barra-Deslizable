@@ -224,6 +224,16 @@
             aria-label="Escribe un mensaje"
           ></textarea>
           <button
+            id="btn-record-audio"
+            type="button"
+            class="icon-btn record-btn"
+            disabled
+            aria-label="Grabar nota de voz"
+            title="Grabar nota de voz"
+          >
+            🎤
+          </button>
+          <button
             id="btn-send"
             type="submit"
             class="send-btn"
@@ -236,6 +246,30 @@
               <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
             </svg>
           </button>
+
+          <div id="voice-recording-bar" class="voice-recording-bar" hidden>
+            <span class="recording-indicator" aria-hidden="true"></span>
+            <span class="recording-label">Grabando</span>
+            <span id="recording-timer" class="recording-timer" aria-live="off">0:00</span>
+            <button
+              id="btn-cancel-recording"
+              type="button"
+              class="icon-btn icon-btn-danger"
+              aria-label="Cancelar nota de voz"
+              title="Cancelar grabación"
+            >
+              ✕
+            </button>
+            <button
+              id="btn-send-recording"
+              type="button"
+              class="send-btn"
+              aria-label="Enviar nota de voz"
+              title="Enviar nota de voz"
+            >
+              ➤
+            </button>
+          </div>
         </form>
       </main>
     </div>
