@@ -2234,6 +2234,11 @@ function resolveQuotedPayload(chatId, quotedMessageId) {
         message: saved.message,
         chat: saved.chat,
       };
+      console.log('[SEND ACK]', {
+        id: sentMsg?.key?.id,
+        clientTempId,
+        hasAckFn: typeof ack === 'function',
+      });
       respond(confirmation);
 
       if (saved.added || saved.updated) {
@@ -2353,6 +2358,11 @@ function resolveQuotedPayload(chatId, quotedMessageId) {
         message: saved.message,
         chat: saved.chat,
       };
+      console.log('[SEND ACK]', {
+        id: sentMsg?.key?.id,
+        clientTempId,
+        hasAckFn: typeof ack === 'function',
+      });
       respond(confirmation);
 
       if (saved.added || saved.updated) {
@@ -2501,6 +2511,11 @@ function resolveQuotedPayload(chatId, quotedMessageId) {
         message: saved.message,
         chat: saved.chat,
       };
+      console.log('[SEND ACK]', {
+        id: sentMsg?.key?.id,
+        clientTempId,
+        hasAckFn: typeof ack === 'function',
+      });
       respond(confirmation);
 
       if (saved.added || saved.updated) {
@@ -2631,6 +2646,11 @@ function resolveQuotedPayload(chatId, quotedMessageId) {
         message: saved.message,
         chat: saved.chat,
       };
+      console.log('[SEND ACK]', {
+        id: sentMsg?.key?.id,
+        clientTempId,
+        hasAckFn: typeof ack === 'function',
+      });
       respond(confirmation);
 
       if (saved.added || saved.updated) {

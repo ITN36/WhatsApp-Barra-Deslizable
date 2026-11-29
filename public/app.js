@@ -1697,6 +1697,14 @@ function findMessageRowByIds(ids = []) {
       return child;
     }
   }
+  for (const id of targets) {
+    const fallback = elements.messagesContainer.querySelector(
+      `.message-row[data-message-id="${CSS.escape(id)}"]`
+    );
+    if (fallback) {
+      return fallback;
+    }
+  }
   return null;
 }
 
@@ -2532,7 +2540,7 @@ function submitMessage() {
         updateRenderedMessageAck(
           clientTempId,
           result.message?.id || result.messageId || null,
-          result.status || result.message?.status || 'sent'
+          result.status || result.message?.status || result.message?.ack || 'sent'
         );
       } else {
         updateRenderedMessageAck(clientTempId, null, 'error', {
