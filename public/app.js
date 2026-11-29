@@ -921,45 +921,50 @@ function groupConsecutiveImages(messages = []) {
 
 function createMediaPlaceholderElement(msg, { compact = false } = {}) {
   const isAudio = msg?.type === 'audio';
+  const isExpired = Boolean(msg?.mediaExpired);
   const placeholder = document.createElement('div');
   placeholder.className = 'media-placeholder';
 
   const statusText = document.createElement('span');
   statusText.className = 'media-placeholder-text';
-  if (isAudio) {
-    statusText.textContent = msg.mediaExpired
-      ? '⚠️ Audio no disponible en historial'
-      : 'Audio pendiente de descarga';
+  if (isExpired) {
+    statusText.textContent = compact
+      ? '⚠️ Expirado'
+      : 'Archivo expirado en WhatsApp';
+  } else if (isAudio) {
+    statusText.textContent = 'Audio pendiente de descarga';
   } else {
     statusText.textContent = compact
       ? '⚠️ Imagen'
-      : msg.mediaExpired
-        ? '⚠️ Imagen no disponible en historial'
-        : 'Imagen pendiente de descarga';
+      : 'Imagen pendiente de descarga';
   }
 
-  const retryBtn = document.createElement('button');
-  retryBtn.type = 'button';
-  retryBtn.className = 'media-retry-btn';
-  retryBtn.textContent = isAudio
-    ? '🔄 Cargar audio'
-    : compact
-      ? '🔄 Cargar'
-      : '🔄 Cargar imagen';
-  retryBtn.addEventListener('click', (event) => {
-    event.stopPropagation();
-    if (!state.selectedChatId || !msg.id) {
-      return;
-    }
-    retryBtn.disabled = true;
-    retryBtn.textContent = 'Cargando...';
-    socket.emit('media:retry', {
-      chatId: state.selectedChatId,
-      messageId: msg.id,
-    });
-  });
+  placeholder.appendChild(statusText);
 
-  placeholder.append(statusText, retryBtn);
+  if (!isExpired) {
+    const retryBtn = document.createElement('button');
+    retryBtn.type = 'button';
+    retryBtn.className = 'media-retry-btn';
+    retryBtn.textContent = isAudio
+      ? '🔄 Cargar audio'
+      : compact
+        ? '🔄 Cargar'
+        : '🔄 Cargar imagen';
+    retryBtn.addEventListener('click', (event) => {
+      event.stopPropagation();
+      if (!state.selectedChatId || !msg.id) {
+        return;
+      }
+      retryBtn.disabled = true;
+      retryBtn.textContent = 'Cargando...';
+      socket.emit('media:retry', {
+        chatId: state.selectedChatId,
+        messageId: msg.id,
+      });
+    });
+    placeholder.appendChild(retryBtn);
+  }
+
   return placeholder;
 }
 
@@ -2929,7 +2934,17 @@ socket.on('chat:more-messages', ({ chatId, messages, hasMore }) => {
 
 socket.on(
   'message:media-updated',
-  ({ ok, chatId, messageId, type, mimetype, mediaUrl, isThumbnail }) => {
+  ({
+    ok,
+    chatId,
+    messageId,
+    type,
+    mimetype,
+    mediaUrl,
+    isThumbnail,
+    mediaExpired,
+    canRetry,
+  }) => {
     if (chatId !== state.selectedChatId || !messageId) {
       return;
     }
@@ -3024,9 +3039,27 @@ socket.on(
       return;
     }
 
+    if (storedMsg && ok === false) {
+      storedMsg.mediaExpired = Boolean(mediaExpired);
+    }
+
     if (host) {
       const retryBtn = host.querySelector('.media-retry-btn');
       const statusEl = host.querySelector('.media-placeholder-text');
+      const isDead = Boolean(mediaExpired) && canRetry === false;
+
+      if (isDead) {
+        if (retryBtn) {
+          retryBtn.remove();
+        }
+        if (statusEl) {
+          statusEl.textContent = isAlbumCell
+            ? '⚠️ Expirado'
+            : 'Archivo expirado en WhatsApp';
+        }
+        return;
+      }
+
       if (retryBtn) {
         retryBtn.disabled = false;
         retryBtn.textContent = isAudioMedia

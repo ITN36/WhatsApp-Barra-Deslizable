@@ -33,6 +33,7 @@ import {
   loadSessionCache,
   mapWAStatusToAck,
   markChatAsRead,
+  markMediaExpired,
   normalizeJid,
   refreshAllChatNames,
   registerJidAlias,
@@ -42,6 +43,7 @@ import {
   searchChats,
   selectRecentHistoryMessages,
   updateMessageStatus,
+  updateRawMessageMedia,
   upsertChats,
   upsertContacts,
 } from './store.js';
@@ -693,21 +695,43 @@ function collectStreamToBuffer(stream, maxBytes = MAX_IMAGE_BYTES) {
   });
 }
 
+function isExpiredCdnError(err) {
+  if (!err) {
+    return false;
+  }
+  const status =
+    err?.status ?? err?.output?.statusCode ?? err?.cause?.status ?? null;
+  if (status === 404 || status === 410 || status === 403) {
+    return true;
+  }
+  const text = `${err?.name || ''} ${err?.code || ''} ${err?.message || ''} ${
+    err?.cause?.message || ''
+  }`;
+  return /Failed to fetch stream|Media re-upload failed by device|\b404\b|\b410\b|status code 404|status code 410|status code 403/i.test(
+    text
+  );
+}
+
 /**
- * Descarga multimedia vía stream con manejo explícito de eventos 'error' y reintento automático (1.5s).
+ * Descarga multimedia vía stream con manejo explícito de eventos 'error',
+ * re-subida vía `sock.updateMediaMessage` ante URLs expiradas (404/410/Failed to fetch stream),
+ * y marcado permanente `mediaExpired` si el teléfono ya no conserva el archivo.
  */
 async function safeDownloadMedia(
   rawMsg,
   retries = 1,
-  maxBytes = MAX_IMAGE_BYTES
+  maxBytes = MAX_IMAGE_BYTES,
+  { chatId = null, messageId = null } = {}
 ) {
-  const unwrappedMsg = unwrapMessage(rawMsg);
-  const msgId = unwrappedMsg?.key?.id || rawMsg?.key?.id || 'sin-id';
+  let currentMsg = unwrapMessage(rawMsg);
+  const msgId = currentMsg?.key?.id || rawMsg?.key?.id || messageId || 'sin-id';
 
-  if (!unwrappedMsg?.message) {
+  if (!currentMsg?.message) {
     console.error(`[MEDIA FAIL] id=${msgId} motivo=Mensaje vacío tras unwrapMessage`);
     return null;
   }
+
+  let reuploadAttempted = false;
 
   for (let attempt = 0; attempt <= retries; attempt += 1) {
     const reuploadRequest = activeSocket
@@ -716,7 +740,7 @@ async function safeDownloadMedia(
 
     try {
       const stream = await downloadMediaMessage(
-        unwrappedMsg,
+        currentMsg,
         'stream',
         {},
         {
@@ -733,6 +757,54 @@ async function safeDownloadMedia(
       throw new Error('Buffer vacío recibido del CDN');
     } catch (err) {
       const reason = err?.cause?.code || err?.code || err?.message || String(err);
+
+      if (/Media re-upload failed by device/i.test(reason)) {
+        console.warn(`[MEDIA EXPIRED] id=${msgId} motivo=${reason}`);
+        if (chatId && messageId) {
+          markMediaExpired(chatId, messageId);
+        }
+        return null;
+      }
+
+      if (isExpiredCdnError(err)) {
+        if (!reuploadAttempted && activeSocket && sessionState.connected) {
+          reuploadAttempted = true;
+          console.warn(
+            `[MEDIA REUPLOAD] id=${msgId} URL expirada (${reason}). Solicitando re-subida al teléfono...`
+          );
+          try {
+            const updatedMsg = await activeSocket.updateMediaMessage(currentMsg);
+            if (!updatedMsg?.message) {
+              throw new Error('updateMediaMessage no devolvió un mensaje válido');
+            }
+            currentMsg = unwrapMessage(updatedMsg);
+            if (chatId && messageId) {
+              updateRawMessageMedia(chatId, messageId, currentMsg);
+            }
+            attempt = Math.max(attempt - 1, -1);
+            continue;
+          } catch (reuploadErr) {
+            const reuploadReason = reuploadErr?.message || String(reuploadErr);
+            console.warn(
+              `[MEDIA EXPIRED] id=${msgId} re-subida rechazada (${reuploadReason})`
+            );
+            if (chatId && messageId) {
+              markMediaExpired(chatId, messageId);
+            }
+            return null;
+          }
+        }
+
+        if (reuploadAttempted) {
+          console.warn(
+            `[MEDIA EXPIRED] id=${msgId} descarga falló tras re-subida (${reason})`
+          );
+          if (chatId && messageId) {
+            markMediaExpired(chatId, messageId);
+          }
+          return null;
+        }
+      }
 
       if (attempt < retries) {
         console.warn(
@@ -810,7 +882,10 @@ async function hydrateMediaBatch(chatId, messagesBatch = [], { forceRetry = fals
         }
 
         const maxBytes = isAudio ? MAX_AUDIO_BYTES : MAX_IMAGE_BYTES;
-        const buffer = await safeDownloadMedia(unwrappedRawMsg, 1, maxBytes);
+        const buffer = await safeDownloadMedia(unwrappedRawMsg, 1, maxBytes, {
+          chatId,
+          messageId: msg.id,
+        });
 
         if (
           Buffer.isBuffer(buffer) &&
@@ -842,11 +917,14 @@ async function hydrateMediaBatch(chatId, messagesBatch = [], { forceRetry = fals
             canRetry: false,
           };
         } else {
-          // Conserva rawMsg en store.js y cualquier jpegThumbnail para permitir reintento bajo demanda
+          const storedAfter = getChatMessages(chatId, { includeRaw: true }).find(
+            (item) => item.id === msg.id
+          );
+          const isPermanentlyExpired = Boolean(storedAfter?.mediaExpired);
           hydrated[currentIndex] = {
             ...msg,
-            mediaExpired: !msg.mediaUrl,
-            canRetry: true,
+            mediaExpired: isPermanentlyExpired || !msg.mediaUrl,
+            canRetry: !isPermanentlyExpired && Boolean(storedAfter?.rawMsg ?? msg.rawMsg),
           };
         }
       }
@@ -1377,6 +1455,7 @@ io.on('connection', (socket) => {
 
     const hasResolvedMedia = Boolean(hydrated?.mediaUrl && !hydrated?.isThumbnail);
     const hasAnyMedia = Boolean(hydrated?.mediaUrl);
+    const mediaExpired = Boolean(hydrated?.mediaExpired);
 
     reply({
       ok: hasResolvedMedia || hasAnyMedia,
@@ -1386,7 +1465,9 @@ io.on('connection', (socket) => {
       mimetype: hydrated?.mimetype || targetMsg.mimetype || null,
       mediaUrl: hydrated?.mediaUrl || null,
       isThumbnail: Boolean(hydrated?.isThumbnail),
-      mediaExpired: Boolean(hydrated?.mediaExpired),
+      mediaExpired,
+      canRetry:
+        hydrated?.canRetry !== undefined ? Boolean(hydrated.canRetry) : !mediaExpired,
     });
   });
 
