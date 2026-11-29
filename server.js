@@ -954,16 +954,39 @@ async function handleIncomingWAMessages(
     }
 
     const fromMe = Boolean(normalizedMsg.key?.fromMe);
+    const isGroupChat = chatId.endsWith('@g.us');
+    const participantPrimary = safeNormalizeJid(
+      normalizedMsg.key?.participant || msg.key?.participant || ''
+    );
+    const participantAlt = safeNormalizeJid(
+      normalizedMsg.key?.participantAlt || msg.key?.participantAlt || ''
+    );
+    const senderJid =
+      isGroupChat && !fromMe
+        ? participantAlt.endsWith('@s.whatsapp.net')
+          ? participantAlt
+          : participantPrimary || participantAlt
+        : '';
+    const senderPushName =
+      normalizedMsg.pushName || msg.pushName || '';
     const messageTimestamp = normalizeTimestamp(normalizedMsg.messageTimestamp, {
       fallbackNow: true,
     });
     const chatIsOpen = isChatOpenInAnyClient(chatId);
     const shouldCountUnread = incrementUnread && !fromMe && !chatIsOpen;
     const baseOptions = {
-      pushName: normalizedMsg.pushName,
+      pushName: senderPushName,
       incrementUnread: shouldCountUnread,
       waKey: normalizedMsg.key,
     };
+
+    const senderFields =
+      isGroupChat && !fromMe
+        ? {
+            ...(senderJid ? { senderJid } : {}),
+            ...(senderPushName ? { pushName: senderPushName } : {}),
+          }
+        : {};
 
     let result = { added: false, message: null, chat: null };
 
@@ -1001,6 +1024,7 @@ async function handleIncomingWAMessages(
           isThumbnail,
           mediaExpired: false,
           rawMsg: rawMsgRef,
+          ...senderFields,
           timestamp: messageTimestamp,
           status: fromMe ? mapWAStatusToAck(normalizedMsg.status) || 'sent' : undefined,
         },
@@ -1035,6 +1059,7 @@ async function handleIncomingWAMessages(
           ptt: extracted.ptt,
           mediaExpired: false,
           rawMsg: rawMsgRef,
+          ...senderFields,
           timestamp: messageTimestamp,
           status: fromMe ? mapWAStatusToAck(normalizedMsg.status) || 'sent' : undefined,
         },
@@ -1048,6 +1073,7 @@ async function handleIncomingWAMessages(
           fromMe,
           type: 'text',
           text: extracted.text,
+          ...senderFields,
           timestamp: messageTimestamp,
           status: fromMe ? mapWAStatusToAck(normalizedMsg.status) || 'sent' : undefined,
         },

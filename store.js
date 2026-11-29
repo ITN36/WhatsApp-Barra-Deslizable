@@ -587,6 +587,33 @@ export function resolveChatName(rawChatId, chatOverride = null) {
 }
 
 /**
+ * Resuelve el nombre a mostrar para un participante/contacto (ej. remitente en grupos):
+ * Prioriza agenda (`contact.name`) -> `verifiedName` -> `contact.notify` -> `fallbackPushName` -> número limpio.
+ */
+export function resolveContactName(rawSenderJid, fallbackPushName = '') {
+  const senderJid = normalizeJid(rawSenderJid);
+  const canonical = senderJid ? canonicalizeChatId(senderJid) || senderJid : '';
+  const contact = canonical ? getContactRecord(canonical) : null;
+
+  if (contact?.name && !isFallbackName(canonical, contact.name)) {
+    return contact.name;
+  }
+  if (contact?.verifiedName && !isFallbackName(canonical, contact.verifiedName)) {
+    return contact.verifiedName;
+  }
+  if (contact?.notify && !isFallbackName(canonical, contact.notify)) {
+    return contact.notify;
+  }
+
+  const push = cleanTextField(fallbackPushName);
+  if (push && !isFallbackName(canonical, push)) {
+    return push;
+  }
+
+  return canonical ? formatCleanNumber(canonical) : '';
+}
+
+/**
  * Re-resuelve el nombre de todos los chats cargados tras actualizar el diccionario de contactos.
  */
 export function refreshAllChatNames() {
@@ -859,13 +886,25 @@ export function upsertChats(chats = []) {
 }
 
 /**
- * Elimina la referencia pesada rawMsg antes de serializar mensajes hacia Socket.io.
+ * Elimina la referencia pesada rawMsg antes de serializar mensajes hacia Socket.io
+ * y resuelve dinámicamente `senderName` para mensajes de otros participantes en grupos.
  */
 export function sanitizeMessageForClient(message) {
   if (!message) {
     return null;
   }
   const { rawMsg: _omitRawMsg, ...publicMessage } = message;
+
+  if (!publicMessage.fromMe && (publicMessage.senderJid || publicMessage.pushName)) {
+    const resolvedSender = resolveContactName(
+      publicMessage.senderJid || '',
+      publicMessage.pushName || ''
+    );
+    if (resolvedSender) {
+      publicMessage.senderName = resolvedSender;
+    }
+  }
+
   return publicMessage;
 }
 
@@ -920,6 +959,20 @@ export function addMessage(rawChatId, messageData, options = {}) {
   const fromMe = Boolean(messageData.fromMe);
   const resolvedStatus =
     messageData.status || (fromMe ? 'sent' : undefined);
+  const isGroup = chatId.endsWith('@g.us');
+  const senderJid =
+    isGroup && !fromMe
+      ? normalizeJid(
+          messageData?.senderJid ||
+            options?.waKey?.participant ||
+            options?.waKey?.participantAlt ||
+            ''
+        )
+      : '';
+  const senderPushName =
+    isGroup && !fromMe
+      ? cleanTextField(messageData?.pushName ?? options?.pushName) || ''
+      : '';
 
   const normalizedMessage = {
     id:
@@ -928,6 +981,8 @@ export function addMessage(rawChatId, messageData, options = {}) {
     fromMe,
     type,
     text,
+    ...(senderJid ? { senderJid } : {}),
+    ...(senderPushName ? { pushName: senderPushName } : {}),
     ...(isMedia
       ? {
           mediaUrl,
@@ -951,6 +1006,12 @@ export function addMessage(rawChatId, messageData, options = {}) {
   if (duplicate) {
     if (resolvedStatus && duplicate.status !== resolvedStatus) {
       duplicate.status = resolvedStatus;
+    }
+    if (!duplicate.senderJid && senderJid) {
+      duplicate.senderJid = senderJid;
+    }
+    if (!duplicate.pushName && senderPushName) {
+      duplicate.pushName = senderPushName;
     }
     if (
       isMedia &&
@@ -1492,6 +1553,11 @@ function serializeMessageForCache(msg) {
     return null;
   }
 
+  const senderFields = {
+    ...(msg.senderJid ? { senderJid: msg.senderJid } : {}),
+    ...(msg.pushName ? { pushName: msg.pushName } : {}),
+  };
+
   if (msg.type === 'image') {
     const compactRaw = compactRawMsgForCache(msg.rawMsg);
     return {
@@ -1502,6 +1568,7 @@ function serializeMessageForCache(msg) {
       mimetype: msg.mimetype || 'image/jpeg',
       timestamp: msg.timestamp,
       mediaExpired: Boolean(msg.mediaExpired),
+      ...senderFields,
       ...(msg.status ? { status: msg.status } : {}),
       ...(compactRaw ? { rawMsg: compactRaw } : {}),
     };
@@ -1519,6 +1586,7 @@ function serializeMessageForCache(msg) {
       ptt: Boolean(msg.ptt),
       timestamp: msg.timestamp,
       mediaExpired: Boolean(msg.mediaExpired),
+      ...senderFields,
       ...(msg.status ? { status: msg.status } : {}),
       ...(compactRaw ? { rawMsg: compactRaw } : {}),
     };
@@ -1530,6 +1598,7 @@ function serializeMessageForCache(msg) {
     type: 'text',
     text: typeof msg.text === 'string' ? msg.text : '',
     timestamp: msg.timestamp,
+    ...senderFields,
     ...(msg.status ? { status: msg.status } : {}),
   };
 }
@@ -1695,6 +1764,8 @@ export function loadSessionCache(filePath = DEFAULT_CACHE_FILE) {
               isThumbnail: false,
               mediaExpired: restoredRaw ? Boolean(msg.mediaExpired) : true,
               rawMsg: restoredRaw,
+              senderJid: msg.senderJid,
+              pushName: msg.pushName,
               timestamp: msg.timestamp,
               status: msg.status,
             });
@@ -1714,6 +1785,8 @@ export function loadSessionCache(filePath = DEFAULT_CACHE_FILE) {
               ptt: Boolean(msg.ptt),
               mediaExpired: restoredRaw ? Boolean(msg.mediaExpired) : true,
               rawMsg: restoredRaw,
+              senderJid: msg.senderJid,
+              pushName: msg.pushName,
               timestamp: msg.timestamp,
               status: msg.status,
             });
@@ -1726,6 +1799,8 @@ export function loadSessionCache(filePath = DEFAULT_CACHE_FILE) {
               fromMe: msg.fromMe,
               type: 'text',
               text: msg.text,
+              senderJid: msg.senderJid,
+              pushName: msg.pushName,
               timestamp: msg.timestamp,
               status: msg.status,
             });
