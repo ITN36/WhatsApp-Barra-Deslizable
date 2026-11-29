@@ -1855,7 +1855,10 @@ io.on('connection', (socket) => {
       flushSessionCacheSync();
 
       // 2. Cerrar socket de Baileys y limpiar timers/listeners
-      clearReconnectTimer();
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
       reconnectAttempts = 0;
       const prevSocket = activeSocket;
       activeSocket = null;
