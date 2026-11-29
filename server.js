@@ -10,6 +10,7 @@ import makeWASocket, {
   DisconnectReason,
   downloadMediaMessage,
   fetchLatestBaileysVersion,
+  jidNormalizedUser,
   useMultiFileAuthState,
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
@@ -32,6 +33,7 @@ import {
   loadSessionCache,
   mapWAStatusToAck,
   markChatAsRead,
+  normalizeJid,
   refreshAllChatNames,
   registerJidAlias,
   sanitizeMessageForClient,
@@ -472,15 +474,47 @@ function extractThumbnailDataUrl(jpegThumbnail) {
 
   return null;
 }
+function safeNormalizeJid(rawJid) {
+  if (typeof rawJid !== 'string' || !rawJid.trim()) {
+    return '';
+  }
+  try {
+    return jidNormalizedUser(rawJid.trim()) || normalizeJid(rawJid);
+  } catch {
+    return normalizeJid(rawJid);
+  }
+}
+
+function normalizeIncomingContactBatch(contacts = []) {
+  return contacts.map((c) => {
+    const rawPhone =
+      typeof c?.phoneNumber === 'string' ? c.phoneNumber.trim() : '';
+    const normalizedPhone = rawPhone
+      ? rawPhone.includes('@')
+        ? safeNormalizeJid(rawPhone)
+        : rawPhone
+      : undefined;
+
+    return {
+      id: safeNormalizeJid(c?.id) || c?.id,
+      lid: safeNormalizeJid(c?.lid) || c?.lid,
+      phoneNumber: normalizedPhone,
+      name: c?.name,
+      notify: c?.notify,
+      verifiedName: c?.verifiedName,
+    };
+  });
+}
+
 function resolveIncomingChatId(waMessage) {
   const key = waMessage?.key;
   if (!key) {
     return null;
   }
-  const primary = key.remoteJid;
-  const alt = key.remoteJidAlt;
+  const primary = safeNormalizeJid(key.remoteJid) || key.remoteJid;
+  const alt = safeNormalizeJid(key.remoteJidAlt) || key.remoteJidAlt;
 
-  if (typeof primary === 'string' && typeof alt === 'string') {
+  if (typeof primary === 'string' && typeof alt === 'string' && alt) {
     const unified = registerJidAlias(primary, alt);
     if (unified) {
       return unified;
@@ -1734,16 +1768,7 @@ async function startWhatsApp() {
       );
 
       // Acumulativo: nunca sobrescribe chats, contactos de agenda o mensajes de lotes previos
-      upsertContacts(
-        contacts.map((c) => ({
-          id: c?.id,
-          lid: c?.lid,
-          phoneNumber: c?.phoneNumber,
-          name: c?.name,
-          notify: c?.notify,
-          verifiedName: c?.verifiedName,
-        }))
-      );
+      upsertContacts(normalizeIncomingContactBatch(contacts));
 
       const normalizedChats = chats.map((chat) => ({
         ...chat,
@@ -1830,16 +1855,7 @@ async function startWhatsApp() {
       return;
     }
 
-    upsertContacts(
-      contacts.map((c) => ({
-        id: c?.id,
-        lid: c?.lid,
-        phoneNumber: c?.phoneNumber,
-        name: c?.name,
-        notify: c?.notify,
-        verifiedName: c?.verifiedName,
-      }))
-    );
+    upsertContacts(normalizeIncomingContactBatch(contacts));
     refreshAllChatNames();
     emitChatsUpdate();
   });
@@ -1849,16 +1865,7 @@ async function startWhatsApp() {
       return;
     }
 
-    upsertContacts(
-      contacts.map((c) => ({
-        id: c?.id,
-        lid: c?.lid,
-        phoneNumber: c?.phoneNumber,
-        name: c?.name,
-        notify: c?.notify,
-        verifiedName: c?.verifiedName,
-      }))
-    );
+    upsertContacts(normalizeIncomingContactBatch(contacts));
     refreshAllChatNames();
     emitChatsUpdate();
   });
@@ -1893,7 +1900,7 @@ async function startWhatsApp() {
     }
 
     for (const item of updates) {
-      const chatId = item?.key?.remoteJid;
+      const chatId = canonicalizeChatId(item?.key?.remoteJid);
       const messageId = item?.key?.id;
       const ackStatus = mapWAStatusToAck(item?.update?.status);
 

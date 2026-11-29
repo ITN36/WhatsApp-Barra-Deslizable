@@ -7,6 +7,7 @@ import {
 } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { jidNormalizedUser } from '@whiskeysockets/baileys';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -185,23 +186,73 @@ export function mapWAStatusToAck(waStatus) {
 function isSupportedChatId(chatId) {
   return (
     typeof chatId === 'string' &&
-    chatId.length > 0 &&
-    chatId !== 'status@broadcast'
+    chatId.trim().length > 0 &&
+    chatId.trim() !== 'status@broadcast'
   );
 }
 
 /**
- * Resuelve alias de JID (@lid -> @s.whatsapp.net) para unificar chats y mensajes.
+ * Normaliza un JID de WhatsApp eliminando el sufijo de dispositivo (`:device`) con `jidNormalizedUser`.
+ */
+export function normalizeJid(rawJid) {
+  if (typeof rawJid !== 'string') {
+    return '';
+  }
+  const trimmed = rawJid.trim();
+  if (!trimmed || trimmed === 'status@broadcast') {
+    return '';
+  }
+
+  try {
+    const normalized = jidNormalizedUser(trimmed);
+    if (normalized) {
+      return normalized;
+    }
+  } catch {
+    // Usar normalización manual si no corresponde a un dominio JID estándar
+  }
+
+  const atIndex = trimmed.indexOf('@');
+  if (atIndex > 0) {
+    const userPart = trimmed.slice(0, atIndex).split(':')[0];
+    const domainPart = trimmed.slice(atIndex);
+    return `${userPart}${domainPart}`;
+  }
+
+  return trimmed;
+}
+
+function normalizePhoneFieldToJid(rawPhone) {
+  if (typeof rawPhone !== 'string') {
+    return '';
+  }
+  const trimmed = rawPhone.trim();
+  if (!trimmed) {
+    return '';
+  }
+  if (trimmed.includes('@')) {
+    return normalizeJid(trimmed);
+  }
+  const digits = trimmed.replace(/\D/g, '');
+  return digits.length >= 10 ? `${digits}@s.whatsapp.net` : '';
+}
+
+/**
+ * Resuelve alias de JID (@lid -> @s.whatsapp.net) y normaliza dispositivo para unificar chats, contactos y mensajes.
  */
 export function canonicalizeChatId(chatId) {
   if (!isSupportedChatId(chatId)) {
     return null;
   }
 
-  let current = chatId;
+  let current = normalizeJid(chatId);
+  if (!isSupportedChatId(current)) {
+    return null;
+  }
+
   let hops = 0;
   while (jidAliasMap.has(current) && hops < 4) {
-    const next = jidAliasMap.get(current);
+    const next = normalizeJid(jidAliasMap.get(current));
     if (!next || next === current) {
       break;
     }
@@ -464,12 +515,14 @@ function mergeContactRecords(existing, incoming) {
 }
 
 function getContactRecord(rawChatId) {
-  if (!isSupportedChatId(rawChatId)) {
+  const normalizedRaw = normalizeJid(rawChatId);
+  if (!isSupportedChatId(normalizedRaw)) {
     return null;
   }
-  const canonical = canonicalizeChatId(rawChatId);
+  const canonical = canonicalizeChatId(normalizedRaw);
   return (
     (canonical ? contactsMap.get(canonical) : null) ||
+    contactsMap.get(normalizedRaw) ||
     contactsMap.get(rawChatId) ||
     null
   );
@@ -586,8 +639,8 @@ function getLatestStoredMessage(chatId) {
 }
 
 /**
- * Registra o actualiza el diccionario de contactos indexado tanto por id (@s.whatsapp.net)
- * como por lid (@lid), preservando siempre contact.name de agenda sobre notify/pushName.
+ * Registra o actualiza el diccionario de contactos indexado bajo todas sus llaves
+ * normalizadas (`jidNormalizedUser(id)`, `lid`, `phoneNumber`), preservando siempre `contact.name` de agenda.
  */
 export function upsertContacts(contacts = []) {
   const touchedChatIds = new Set();
@@ -597,17 +650,14 @@ export function upsertContacts(contacts = []) {
       continue;
     }
 
-    const rawId = isSupportedChatId(contact.id) ? contact.id : null;
-    const rawPhone = isSupportedChatId(contact.phoneNumber)
-      ? contact.phoneNumber
-      : null;
-    const rawLid = isSupportedChatId(contact.lid)
-      ? contact.lid
-      : rawId?.endsWith('@lid')
-        ? rawId
-        : null;
+    const rawId = normalizeJid(contact.id);
+    const rawPhone = normalizePhoneFieldToJid(contact.phoneNumber);
+    const explicitLid = normalizeJid(contact.lid);
+    const rawLid = explicitLid || (rawId.endsWith('@lid') ? rawId : '');
 
-    const candidateIds = [rawId, rawPhone, rawLid].filter(Boolean);
+    const candidateIds = Array.from(
+      new Set([rawId, rawPhone, rawLid].filter((id) => isSupportedChatId(id)))
+    );
     if (candidateIds.length === 0) {
       continue;
     }
@@ -621,22 +671,31 @@ export function upsertContacts(contacts = []) {
     const canonicalId =
       canonicalizeChatId(rawPhone || rawId || rawLid) || candidateIds[0];
 
-    const existing =
-      contactsMap.get(canonicalId) ||
-      (rawLid ? contactsMap.get(rawLid) : null) ||
-      (rawId ? contactsMap.get(rawId) : null);
+    let existing = contactsMap.get(canonicalId) || null;
+    if (!existing) {
+      for (const candidate of candidateIds) {
+        const hit = contactsMap.get(candidate);
+        if (hit) {
+          existing = hit;
+          break;
+        }
+      }
+    }
 
     const merged = mergeContactRecords(existing, {
       id: canonicalId,
-      lid: rawLid || existing?.lid || null,
+      lid: rawLid || normalizeJid(existing?.lid) || null,
       name: contact.name,
       verifiedName: contact.verifiedName,
       notify: contact.notify,
     });
 
     contactsMap.set(canonicalId, merged);
+    for (const keyId of candidateIds) {
+      contactsMap.set(keyId, merged);
+    }
     if (merged.lid) {
-      contactsMap.set(merged.lid, merged);
+      contactsMap.set(normalizeJid(merged.lid), merged);
     }
 
     const existingChat = chatsMap.get(canonicalId);
@@ -1113,8 +1172,13 @@ export function getChats() {
   return Array.from(chatsMap.values())
     .map((chat) => {
       const messageCount = getStoredMessageCount(chat.id);
+      const dynamicName = resolveChatName(chat.id, {
+        subject: chat.subject,
+        name: chat.name,
+      });
       return {
         ...chat,
+        name: dynamicName || chat.name,
         hasMessages: messageCount > 0,
       };
     })
@@ -1565,8 +1629,10 @@ export function loadSessionCache(filePath = DEFAULT_CACHE_FILE) {
 
     if (Array.isArray(data?.jidAliases)) {
       for (const [alias, canonical] of data.jidAliases) {
-        if (isSupportedChatId(alias) && isSupportedChatId(canonical)) {
-          jidAliasMap.set(alias, canonical);
+        const normAlias = normalizeJid(alias);
+        const normCanonical = normalizeJid(canonical);
+        if (isSupportedChatId(normAlias) && isSupportedChatId(normCanonical)) {
+          jidAliasMap.set(normAlias, normCanonical);
         }
       }
     }
