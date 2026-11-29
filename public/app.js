@@ -24,6 +24,8 @@ const elements = {
   updateBannerText: document.getElementById('update-banner-text'),
   btnApplyUpdate: document.getElementById('btn-apply-update'),
   btnDismissUpdate: document.getElementById('btn-dismiss-update'),
+  chatMain: document.getElementById('chat-main'),
+  dropZoneOverlay: document.getElementById('drop-zone-overlay'),
   messagesContainer: document.getElementById('messages-container'),
   imagePreviewBar: document.getElementById('image-preview-bar'),
   imagePreviewThumb: document.getElementById('image-preview-thumb'),
@@ -95,6 +97,7 @@ const state = {
   chatImages: [],
   currentImageIndex: -1,
   lightboxRetriedIds: new Set(),
+  dragCounter: 0,
 };
 
 function toSafeText(value, fallback = '') {
@@ -145,7 +148,36 @@ function setComposerEnabled(enabled) {
   }
   if (!enabled) {
     clearPendingImage();
+    resetDropZone();
   }
+}
+
+function hasDraggedFiles(dataTransfer) {
+  return Array.from(dataTransfer?.types || []).includes('Files');
+}
+
+function canAcceptDroppedImage() {
+  return Boolean(
+    state.selectedChatId &&
+      state.connected &&
+      !isImageLightboxOpen() &&
+      elements.qrOverlay?.classList.contains('hidden')
+  );
+}
+
+function setDropZoneVisible(visible) {
+  if (!elements.dropZoneOverlay) {
+    return;
+  }
+  const show = Boolean(visible);
+  elements.dropZoneOverlay.hidden = !show;
+  elements.dropZoneOverlay.classList.toggle('is-visible', show);
+  elements.dropZoneOverlay.setAttribute('aria-hidden', String(!show));
+}
+
+function resetDropZone() {
+  state.dragCounter = 0;
+  setDropZoneVisible(false);
 }
 
 function clearPendingImage() {
@@ -1829,6 +1861,72 @@ elements.messageInput.addEventListener('paste', (event) => {
       }
     }
   }
+});
+
+// Evita que soltar un archivo en cualquier zona de la ventana reemplace la página
+window.addEventListener('dragover', (event) => {
+  event.preventDefault();
+});
+
+window.addEventListener('drop', (event) => {
+  event.preventDefault();
+  resetDropZone();
+});
+
+window.addEventListener('dragend', resetDropZone);
+
+elements.chatMain?.addEventListener('dragenter', (event) => {
+  if (!hasDraggedFiles(event.dataTransfer) || !canAcceptDroppedImage()) {
+    return;
+  }
+  event.preventDefault();
+  state.dragCounter += 1;
+  setDropZoneVisible(true);
+});
+
+elements.chatMain?.addEventListener('dragover', (event) => {
+  event.preventDefault();
+  if (hasDraggedFiles(event.dataTransfer) && canAcceptDroppedImage()) {
+    if (event.dataTransfer) {
+      event.dataTransfer.dropEffect = 'copy';
+    }
+    if (state.dragCounter <= 0) {
+      state.dragCounter = 1;
+      setDropZoneVisible(true);
+    }
+  } else if (event.dataTransfer) {
+    event.dataTransfer.dropEffect = 'none';
+  }
+});
+
+elements.chatMain?.addEventListener('dragleave', (event) => {
+  if (!hasDraggedFiles(event.dataTransfer) && state.dragCounter === 0) {
+    return;
+  }
+  state.dragCounter = Math.max(0, state.dragCounter - 1);
+  if (state.dragCounter === 0) {
+    setDropZoneVisible(false);
+  }
+});
+
+elements.chatMain?.addEventListener('drop', (event) => {
+  event.preventDefault();
+  event.stopPropagation();
+  resetDropZone();
+
+  if (!canAcceptDroppedImage()) {
+    return;
+  }
+
+  const files = Array.from(event.dataTransfer?.files || []);
+  if (files.length === 0) {
+    return;
+  }
+
+  const imageFile = files.find(
+    (file) => file?.type && file.type.startsWith('image/')
+  );
+  stageImageFile(imageFile || files[0]);
 });
 
 elements.btnCloseLightbox?.addEventListener('click', closeImageLightbox);
