@@ -185,6 +185,22 @@
           <p class="drop-zone-message">📷 Suelta la imagen o video aquí para enviarlo</p>
         </div>
 
+        <div id="reply-preview-bar" class="reply-preview-bar" hidden>
+          <div class="reply-preview-content">
+            <span id="reply-preview-sender" class="reply-preview-sender"></span>
+            <span id="reply-preview-text" class="reply-preview-text"></span>
+          </div>
+          <button
+            id="btn-cancel-reply"
+            type="button"
+            class="icon-btn icon-btn-danger"
+            aria-label="Cancelar respuesta"
+            title="Cancelar respuesta"
+          >
+            ✕
+          </button>
+        </div>
+
         <div id="image-preview-bar" class="image-preview-bar" hidden>
           <img
             id="image-preview-thumb"

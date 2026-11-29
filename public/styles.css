@@ -1197,6 +1197,76 @@ body {
   animation: messageFlash 1.5s ease;
 }
 
+.message-reply-btn {
+  opacity: 0;
+  align-self: center;
+  border: none;
+  background: rgba(17, 27, 33, 0.72);
+  color: var(--text-secondary);
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  font-size: 0.85rem;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: opacity 0.15s ease, color 0.15s ease, background-color 0.15s ease;
+  flex-shrink: 0;
+}
+
+.message-row:hover .message-reply-btn,
+.message-reply-btn:focus-visible {
+  opacity: 1;
+}
+
+.message-reply-btn:hover {
+  color: var(--text-primary);
+  background: rgba(0, 168, 132, 0.25);
+}
+
+.reply-preview-bar {
+  flex-shrink: 0;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  padding: 0.42rem 0.9rem;
+  background: var(--bg-panel);
+  border-top: 1px solid var(--border-subtle);
+  border-left: 3px solid #00a884;
+}
+
+.reply-preview-bar[hidden] {
+  display: none;
+}
+
+.reply-preview-content {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 0.1rem;
+}
+
+.reply-preview-sender {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: #00a884;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.reply-preview-text {
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 @keyframes messageFlash {
   0% {
     box-shadow: 0 0 0 2px rgba(0, 168, 132, 0.85);

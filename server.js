@@ -30,6 +30,7 @@ import {
   getChatMessagesPage,
   getChats,
   getChatsPage,
+  getMessageById,
   getRawMessage,
   loadSessionCache,
   mapWAStatusToAck,
@@ -2049,6 +2050,46 @@ io.on('connection', (socket) => {
   socket.on('media:retry', handleOnDemandMediaRetry);
   socket.on('media:download', handleOnDemandMediaRetry);
 
+function resolveQuotedPayload(chatId, quotedMessageId) {
+  if (!quotedMessageId || typeof quotedMessageId !== 'string') {
+    return { sendOptions: undefined, quotedPreview: null };
+  }
+  const originalMsg = getMessageById(chatId, quotedMessageId.trim());
+  if (!originalMsg) {
+    return { sendOptions: undefined, quotedPreview: null };
+  }
+
+  const sendOptions = originalMsg.rawMsg
+    ? { quoted: originalMsg.rawMsg }
+    : undefined;
+
+  const typeLabels = {
+    image: '📷 Imagen',
+    video: '🎥 Video',
+    audio: originalMsg.ptt ? '🎤 Nota de voz' : '🎵 Audio',
+    sticker: '✨ Sticker',
+    document: '📄 Documento',
+  };
+  const previewText =
+    typeof originalMsg.text === 'string' && originalMsg.text.trim()
+      ? originalMsg.text.trim()
+      : typeLabels[originalMsg.type] || '💬 Mensaje';
+
+  const senderJid = originalMsg.fromMe
+    ? normalizeJid(activeSocket?.user?.id || '')
+    : originalMsg.senderJid || (!chatId.endsWith('@g.us') ? chatId : '');
+
+  return {
+    sendOptions,
+    quotedPreview: {
+      id: originalMsg.id,
+      senderJid,
+      type: originalMsg.type || 'text',
+      text: previewText,
+    },
+  };
+}
+
   socket.on('message:send', async (payload, ack) => {
     const chatId = typeof payload?.chatId === 'string' ? payload.chatId.trim() : '';
     const text = typeof payload?.text === 'string' ? payload.text.trim() : '';
@@ -2086,7 +2127,15 @@ io.on('connection', (socket) => {
     }
 
     try {
-      const sentMsg = await activeSocket.sendMessage(chatId, { text });
+      const { sendOptions, quotedPreview } = resolveQuotedPayload(
+        chatId,
+        payload?.quotedMessageId
+      );
+      const sentMsg = await activeSocket.sendMessage(
+        chatId,
+        { text },
+        sendOptions
+      );
       if (sentMsg?.key?.id) {
         saveRawMessage(chatId, sentMsg.key.id, sentMsg.message || { conversation: text });
       }
@@ -2094,6 +2143,7 @@ io.on('connection', (socket) => {
         id: sentMsg?.key?.id,
         fromMe: true,
         text,
+        ...(quotedPreview ? { quoted: quotedPreview } : {}),
         timestamp: sentMsg?.messageTimestamp ?? Date.now(),
         status: 'sent',
       });
@@ -2178,11 +2228,19 @@ io.on('connection', (socket) => {
     }
 
     try {
-      const sentMsg = await activeSocket.sendMessage(chatId, {
-        image: parsed.buffer,
-        mimetype: parsed.mimetype,
-        caption,
-      });
+      const { sendOptions, quotedPreview } = resolveQuotedPayload(
+        chatId,
+        payload?.quotedMessageId
+      );
+      const sentMsg = await activeSocket.sendMessage(
+        chatId,
+        {
+          image: parsed.buffer,
+          mimetype: parsed.mimetype,
+          caption,
+        },
+        sendOptions
+      );
 
       if (sentMsg?.key?.id) {
         saveRawMessage(
@@ -2203,6 +2261,7 @@ io.on('connection', (socket) => {
         text: caption,
         mediaUrl: mediaUrlLight,
         mimetype: parsed.mimetype,
+        ...(quotedPreview ? { quoted: quotedPreview } : {}),
         timestamp: sentMsg?.messageTimestamp ?? Date.now(),
         status: 'sent',
       });
@@ -2297,15 +2356,23 @@ io.on('connection', (socket) => {
     );
 
     try {
+      const { sendOptions, quotedPreview } = resolveQuotedPayload(
+        chatId,
+        payload?.quotedMessageId
+      );
       const oggBuffer = await convertAudioToOggOpus(parsed.buffer);
       const oggMimetype = 'audio/ogg; codecs=opus';
 
-      const sentMsg = await activeSocket.sendMessage(chatId, {
-        audio: oggBuffer,
-        mimetype: oggMimetype,
-        ptt: true,
-        seconds: Math.max(1, Math.round(seconds || 1)),
-      });
+      const sentMsg = await activeSocket.sendMessage(
+        chatId,
+        {
+          audio: oggBuffer,
+          mimetype: oggMimetype,
+          ptt: true,
+          seconds: Math.max(1, Math.round(seconds || 1)),
+        },
+        sendOptions
+      );
 
       const realMessageId =
         sentMsg?.key?.id ||
@@ -2338,6 +2405,7 @@ io.on('connection', (socket) => {
         mimetype: oggMimetype,
         seconds,
         ptt: true,
+        ...(quotedPreview ? { quoted: quotedPreview } : {}),
         timestamp: sentMsg?.messageTimestamp ?? Date.now(),
         status: 'sent',
       });
@@ -2427,11 +2495,19 @@ io.on('connection', (socket) => {
     }
 
     try {
-      const sentMsg = await activeSocket.sendMessage(chatId, {
-        video: parsed.buffer,
-        mimetype: parsed.mimetype || 'video/mp4',
-        caption: caption || '',
-      });
+      const { sendOptions, quotedPreview } = resolveQuotedPayload(
+        chatId,
+        payload?.quotedMessageId
+      );
+      const sentMsg = await activeSocket.sendMessage(
+        chatId,
+        {
+          video: parsed.buffer,
+          mimetype: parsed.mimetype || 'video/mp4',
+          caption: caption || '',
+        },
+        sendOptions
+      );
 
       const localMessageId =
         sentMsg?.key?.id || `local-video-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -2462,6 +2538,7 @@ io.on('connection', (socket) => {
         text: caption,
         mediaUrl: videoUrlLight,
         mimetype: parsed.mimetype,
+        ...(quotedPreview ? { quoted: quotedPreview } : {}),
         timestamp: sentMsg?.messageTimestamp ?? Date.now(),
         status: 'sent',
       });

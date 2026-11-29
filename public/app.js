@@ -29,6 +29,10 @@ const elements = {
   chatMain: document.getElementById('chat-main'),
   dropZoneOverlay: document.getElementById('drop-zone-overlay'),
   messagesContainer: document.getElementById('messages-container'),
+  replyPreviewBar: document.getElementById('reply-preview-bar'),
+  replyPreviewSender: document.getElementById('reply-preview-sender'),
+  replyPreviewText: document.getElementById('reply-preview-text'),
+  btnCancelReply: document.getElementById('btn-cancel-reply'),
   imagePreviewBar: document.getElementById('image-preview-bar'),
   imagePreviewThumb: document.getElementById('image-preview-thumb'),
   videoPreviewThumb: document.getElementById('video-preview-thumb'),
@@ -117,6 +121,7 @@ const state = {
   reloadingAfterUpdate: false,
   updateDismissed: false,
   showingInstalledNotesVersion: null,
+  replyingTo: null,
   pendingImage: null,
   pendingVideo: null,
   chatImages: [],
@@ -212,6 +217,7 @@ function setComposerEnabled(enabled) {
   }
   if (!enabled) {
     clearPendingImage();
+    clearReplyingTo();
     resetDropZone();
     finishVoiceRecording('cancel');
   }
@@ -238,6 +244,62 @@ function setDropZoneVisible(visible) {
   elements.dropZoneOverlay.hidden = !show;
   elements.dropZoneOverlay.classList.toggle('is-visible', show);
   elements.dropZoneOverlay.setAttribute('aria-hidden', String(!show));
+}
+
+function getReplyPreviewText(msg) {
+  if (!msg) {
+    return '💬 Mensaje';
+  }
+  const realText = toSafeText(msg.text || '').trim();
+  if (realText) {
+    return realText;
+  }
+  if (msg.type === 'image') return '📷 Imagen';
+  if (msg.type === 'video') return '🎥 Video';
+  if (msg.type === 'audio') return msg.ptt ? '🎤 Nota de voz' : '🎵 Audio';
+  return '💬 Mensaje';
+}
+
+function setReplyingTo(msg) {
+  if (!msg?.id || !state.selectedChatId || !state.connected) {
+    return;
+  }
+  const senderName = msg.fromMe
+    ? 'Tú'
+    : state.selectedChatId.endsWith('@g.us')
+      ? resolveMessageSenderDisplayName(msg)
+      : toSafeText(elements.activeChatName?.textContent || '').trim() || 'Contacto';
+
+  state.replyingTo = {
+    id: msg.id,
+    senderName,
+    text: getReplyPreviewText(msg),
+    type: msg.type || 'text',
+  };
+
+  if (elements.replyPreviewSender) {
+    elements.replyPreviewSender.textContent = senderName;
+  }
+  if (elements.replyPreviewText) {
+    elements.replyPreviewText.textContent = state.replyingTo.text;
+  }
+  if (elements.replyPreviewBar) {
+    elements.replyPreviewBar.hidden = false;
+  }
+  elements.messageInput?.focus();
+}
+
+function clearReplyingTo() {
+  state.replyingTo = null;
+  if (elements.replyPreviewBar) {
+    elements.replyPreviewBar.hidden = true;
+  }
+  if (elements.replyPreviewSender) {
+    elements.replyPreviewSender.textContent = '';
+  }
+  if (elements.replyPreviewText) {
+    elements.replyPreviewText.textContent = '';
+  }
 }
 
 function resetDropZone() {
@@ -1363,7 +1425,23 @@ function renderAlbumBubble(album) {
   }
 
   bubble.appendChild(metaEl);
-  row.appendChild(bubble);
+
+  const replyBtn = document.createElement('button');
+  replyBtn.type = 'button';
+  replyBtn.className = 'message-reply-btn';
+  replyBtn.title = 'Responder';
+  replyBtn.setAttribute('aria-label', 'Responder mensaje');
+  replyBtn.textContent = '↩';
+  replyBtn.addEventListener('click', (event) => {
+    event.stopPropagation();
+    setReplyingTo(msg);
+  });
+
+  if (msg.fromMe) {
+    row.append(replyBtn, bubble);
+  } else {
+    row.append(bubble, replyBtn);
+  }
   return row;
 }
 
@@ -1555,7 +1633,23 @@ function renderMessageBubble(msg) {
   }
 
   bubble.appendChild(metaEl);
-  row.appendChild(bubble);
+
+  const replyBtn = document.createElement('button');
+  replyBtn.type = 'button';
+  replyBtn.className = 'message-reply-btn';
+  replyBtn.title = 'Responder';
+  replyBtn.setAttribute('aria-label', 'Responder mensaje');
+  replyBtn.textContent = '↩';
+  replyBtn.addEventListener('click', (event) => {
+    event.stopPropagation();
+    setReplyingTo(msg);
+  });
+
+  if (msg.fromMe) {
+    row.append(replyBtn, bubble);
+  } else {
+    row.append(bubble, replyBtn);
+  }
   return row;
 }
 
@@ -2173,6 +2267,12 @@ function handleGlobalKeydown(event) {
       return;
     }
 
+    if (state.replyingTo) {
+      event.preventDefault();
+      clearReplyingTo();
+      return;
+    }
+
     if (state.selectedChatId) {
       event.preventDefault();
       clearActiveChat({ notifyServer: true });
@@ -2318,6 +2418,18 @@ function submitMessage() {
     return;
   }
 
+  const activeReply = state.replyingTo
+    ? { ...state.replyingTo }
+    : null;
+  const quotedPayload = activeReply
+    ? {
+        id: activeReply.id,
+        senderName: activeReply.senderName,
+        type: activeReply.type,
+        text: activeReply.text,
+      }
+    : null;
+
   if (state.pendingVideo) {
     const pending = state.pendingVideo;
     const clientTempId = `tmp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -2330,6 +2442,7 @@ function submitMessage() {
       mediaUrl: pending.dataUrl,
       mimetype: pending.mimetype,
       gifPlayback: false,
+      ...(quotedPayload ? { quoted: quotedPayload } : {}),
       timestamp: Date.now(),
       status: 'pending',
     });
@@ -2339,10 +2452,12 @@ function submitMessage() {
       base64Data: pending.base64Data,
       mimetype: pending.mimetype,
       caption: text,
+      quotedMessageId: activeReply?.id || null,
       clientTempId,
     });
 
     clearPendingImage();
+    clearReplyingTo();
     elements.messageInput.value = '';
     autoResizeMessageInput();
     elements.messageInput.focus();
@@ -2360,6 +2475,7 @@ function submitMessage() {
       text,
       mediaUrl: pending.dataUrl,
       mimetype: pending.mimetype,
+      ...(quotedPayload ? { quoted: quotedPayload } : {}),
       timestamp: Date.now(),
       status: 'pending',
     });
@@ -2369,10 +2485,12 @@ function submitMessage() {
       base64Data: pending.base64Data,
       mimetype: pending.mimetype,
       caption: text,
+      quotedMessageId: activeReply?.id || null,
       clientTempId,
     });
 
     clearPendingImage();
+    clearReplyingTo();
     elements.messageInput.value = '';
     autoResizeMessageInput();
     elements.messageInput.focus();
@@ -2390,6 +2508,7 @@ function submitMessage() {
     fromMe: true,
     type: 'text',
     text,
+    ...(quotedPayload ? { quoted: quotedPayload } : {}),
     timestamp: Date.now(),
     status: 'pending',
   });
@@ -2397,8 +2516,11 @@ function submitMessage() {
   socket.emit('message:send', {
     chatId: state.selectedChatId,
     text,
+    quotedMessageId: activeReply?.id || null,
     clientTempId,
   });
+
+  clearReplyingTo();
 
   elements.messageInput.value = '';
   autoResizeMessageInput();
@@ -2503,6 +2625,10 @@ function emitRecordedAudioBlob(blob, mimeType, durationSeconds, targetChatId) {
     }
 
     const clientTempId = `tmp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const activeReply =
+      state.selectedChatId === targetChatId && state.replyingTo
+        ? { ...state.replyingTo }
+        : null;
 
     if (state.selectedChatId === targetChatId) {
       appendMessage({
@@ -2514,9 +2640,22 @@ function emitRecordedAudioBlob(blob, mimeType, durationSeconds, targetChatId) {
         mimetype: mimeType,
         seconds: durationSeconds,
         ptt: true,
+        ...(activeReply
+          ? {
+              quoted: {
+                id: activeReply.id,
+                senderName: activeReply.senderName,
+                type: activeReply.type,
+                text: activeReply.text,
+              },
+            }
+          : {}),
         timestamp: Date.now(),
         status: 'pending',
       });
+      if (activeReply) {
+        clearReplyingTo();
+      }
     }
 
     const entry = { settled: false, timeoutId: null };
@@ -2544,6 +2683,7 @@ function emitRecordedAudioBlob(blob, mimeType, durationSeconds, targetChatId) {
         base64Data,
         mimetype: mimeType,
         seconds: durationSeconds,
+        quotedMessageId: activeReply?.id || null,
         clientTempId,
       },
       (result) => {
@@ -2759,6 +2899,11 @@ elements.imageFileInput?.addEventListener('change', (event) => {
 
 elements.btnCancelImage?.addEventListener('click', () => {
   clearPendingImage();
+  elements.messageInput.focus();
+});
+
+elements.btnCancelReply?.addEventListener('click', () => {
+  clearReplyingTo();
   elements.messageInput.focus();
 });
 

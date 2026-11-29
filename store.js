@@ -1810,6 +1810,38 @@ export function getChatsPage(offset = 0, limit = CHATS_PAGE_SIZE, searchQuery = 
 /**
  * Devuelve todos los mensajes almacenados en memoria para un chat (hasta 200, sin rawMsg por defecto).
  */
+export function getMessageById(rawChatId, messageId) {
+  const chatId = canonicalizeChatId(rawChatId);
+  if (!chatId || !messageId) {
+    return null;
+  }
+  const list = messagesMap.get(chatId);
+  if (!list) {
+    return null;
+  }
+  const found = list.find((msg) => msg.id === messageId);
+  if (!found) {
+    return null;
+  }
+  const rawFallback = found.rawMsg || getRawMessage(chatId, messageId) || null;
+  return {
+    ...found,
+    rawMsg: found.rawMsg
+      ? found.rawMsg
+      : rawFallback
+        ? {
+            key: {
+              remoteJid: chatId,
+              id: found.id,
+              fromMe: Boolean(found.fromMe),
+              ...(found.senderJid ? { participant: found.senderJid } : {}),
+            },
+            message: rawFallback,
+          }
+        : null,
+  };
+}
+
 export function getChatMessages(rawChatId, { includeRaw = false } = {}) {
   const chatId = canonicalizeChatId(rawChatId);
   if (!chatId) {
