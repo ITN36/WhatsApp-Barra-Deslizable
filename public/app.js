@@ -58,6 +58,18 @@ const MAX_CLIENT_IMAGE_BYTES = 12 * 1024 * 1024;
 const MAX_CLIENT_AUDIO_BYTES = 16 * 1024 * 1024;
 const ALBUM_GROUP_WINDOW_MS = 30000;
 const CHATS_PAGE_SIZE = 15;
+const SENDER_PALETTE = [
+  '#53bdeb',
+  '#00d9a6',
+  '#ffb84d',
+  '#ff7eb3',
+  '#b48eff',
+  '#6ee7b7',
+  '#fda4af',
+  '#fcd34d',
+  '#7dd3fc',
+  '#f472b6',
+];
 const LIGHTBOX_ZOOM_MIN = 1;
 const LIGHTBOX_ZOOM_MAX = 4;
 const LIGHTBOX_ZOOM_STEP = 0.25;
@@ -858,6 +870,8 @@ function groupConsecutiveImages(messages = []) {
         type: 'album',
         id: lastItem.id,
         fromMe: Boolean(imageRun[0].fromMe),
+        senderJid: imageRun[0].senderJid || '',
+        senderName: imageRun[0].senderName || '',
         timestamp: lastItem.timestamp,
         status: lastItem.status,
         caption: firstCaption,
@@ -877,7 +891,13 @@ function groupConsecutiveImages(messages = []) {
         imageRun.push(msg);
       } else {
         const prev = imageRun[imageRun.length - 1];
-        const sameSender = Boolean(msg.fromMe) === Boolean(prev.fromMe);
+        const sameSide = Boolean(msg.fromMe) === Boolean(prev.fromMe);
+        const sameParticipant =
+          !state.selectedChatId?.endsWith('@g.us') ||
+          Boolean(msg.fromMe) ||
+          (msg.senderJid || msg.senderName || '') ===
+            (prev.senderJid || prev.senderName || '');
+        const sameSender = sameSide && sameParticipant;
         const withinWindow =
           Math.abs((msg.timestamp || 0) - (prev.timestamp || 0)) <=
           ALBUM_GROUP_WINDOW_MS;
@@ -970,6 +990,31 @@ function createAudioPlayerElement(msg) {
   return wrap;
 }
 
+function getSenderColor(senderKey) {
+  const key = toSafeText(senderKey);
+  let hash = 0;
+  for (let i = 0; i < key.length; i += 1) {
+    hash = (hash * 31 + key.charCodeAt(i)) >>> 0;
+  }
+  return SENDER_PALETTE[hash % SENDER_PALETTE.length];
+}
+
+function createMessageSenderElement(msg) {
+  if (
+    !state.selectedChatId?.endsWith('@g.us') ||
+    msg?.fromMe ||
+    !msg?.senderName
+  ) {
+    return null;
+  }
+
+  const senderEl = document.createElement('div');
+  senderEl.className = 'message-sender';
+  senderEl.textContent = toSafeText(msg.senderName);
+  senderEl.style.color = getSenderColor(msg.senderJid || msg.senderName);
+  return senderEl;
+}
+
 function renderAlbumBubble(album) {
   const row = document.createElement('div');
   row.className = `message-row ${album.fromMe ? 'from-me' : 'from-them'}`;
@@ -981,6 +1026,11 @@ function renderAlbumBubble(album) {
   bubble.className = 'message-bubble has-image has-media is-album';
   if (album.id) {
     bubble.dataset.messageId = album.id;
+  }
+
+  const senderHeader = createMessageSenderElement(album);
+  if (senderHeader) {
+    bubble.appendChild(senderHeader);
   }
 
   const items = Array.isArray(album.items) ? album.items : [];
@@ -1093,6 +1143,11 @@ function renderMessageBubble(msg) {
   bubble.className = 'message-bubble';
   if (msg.id) {
     bubble.dataset.messageId = msg.id;
+  }
+
+  const senderHeader = createMessageSenderElement(msg);
+  if (senderHeader) {
+    bubble.appendChild(senderHeader);
   }
 
   const safeText = toSafeText(msg.text);
@@ -2854,7 +2909,12 @@ socket.on(
           } else if (placeholder) {
             placeholder.replaceWith(audioNode);
           } else {
-            host.prepend(audioNode);
+            const senderHeader = host.querySelector('.message-sender');
+            if (senderHeader) {
+              senderHeader.after(audioNode);
+            } else {
+              host.prepend(audioNode);
+            }
           }
           return;
         }
@@ -2883,7 +2943,12 @@ socket.on(
           if (placeholder) {
             placeholder.replaceWith(freshImg);
           } else {
-            host.prepend(freshImg);
+            const senderHeader = host.querySelector('.message-sender');
+            if (senderHeader) {
+              senderHeader.after(freshImg);
+            } else {
+              host.prepend(freshImg);
+            }
           }
         }
       }

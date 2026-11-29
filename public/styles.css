@@ -965,6 +965,20 @@ body {
   border-top-left-radius: 2px;
 }
 
+.message-sender {
+  font-size: 0.78rem;
+  font-weight: 600;
+  line-height: 1.2;
+  margin-bottom: 3px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.message-bubble.has-image .message-sender {
+  padding: 0.12rem 0.35rem 0.15rem;
+}
+
 .message-text {
   margin: 0;
   white-space: pre-wrap;
