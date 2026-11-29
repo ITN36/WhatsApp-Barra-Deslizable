@@ -246,6 +246,39 @@
           class="lightbox-counter"
           aria-live="polite"
         ></span>
+        <div
+          class="lightbox-zoom-controls"
+          role="group"
+          aria-label="Controles de zoom"
+        >
+          <button
+            id="btn-lightbox-zoom-out"
+            type="button"
+            class="lightbox-zoom-btn"
+            aria-label="Alejar imagen"
+            title="Alejar (−)"
+          >
+            −
+          </button>
+          <button
+            id="btn-lightbox-zoom-reset"
+            type="button"
+            class="lightbox-zoom-btn lightbox-zoom-reset"
+            aria-label="Restablecer zoom al 100%"
+            title="Restablecer zoom (100%)"
+          >
+            100%
+          </button>
+          <button
+            id="btn-lightbox-zoom-in"
+            type="button"
+            class="lightbox-zoom-btn"
+            aria-label="Acercar imagen"
+            title="Acercar (+)"
+          >
+            +
+          </button>
+        </div>
         <button
           id="btn-close-lightbox"
           type="button"
@@ -269,7 +302,14 @@
       </button>
 
       <figure class="lightbox-content">
-        <img id="lightbox-image" class="lightbox-image" alt="Imagen ampliada" />
+        <div id="lightbox-stage" class="lightbox-stage">
+          <img
+            id="lightbox-image"
+            class="lightbox-image"
+            alt="Imagen ampliada"
+            draggable="false"
+          />
+        </div>
         <figcaption id="lightbox-caption" class="lightbox-caption" hidden></figcaption>
       </figure>
 
