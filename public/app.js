@@ -1289,6 +1289,9 @@ function renderAlbumBubble(album) {
   if (senderHeader) {
     bubble.appendChild(senderHeader);
   }
+  if (msg.quoted) {
+    bubble.appendChild(createQuotedMessageElement(msg.quoted));
+  }
 
   const items = Array.isArray(album.items) ? album.items : [];
   const visibleItems = items.slice(0, 4);
@@ -1388,6 +1391,70 @@ function createBubbleImageElement(
   return imgEl;
 }
 
+function jumpToQuotedMessage(quotedId) {
+  if (!quotedId || !elements.messagesContainer) {
+    return;
+  }
+  const target =
+    findMessageRowByIds([quotedId]) ||
+    elements.messagesContainer.querySelector(
+      `[data-message-id="${CSS.escape(String(quotedId))}"]`
+    );
+  if (!target) {
+    return;
+  }
+
+  target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  target.classList.remove('message-highlight');
+  void target.offsetWidth;
+  target.classList.add('message-highlight');
+  setTimeout(() => {
+    target.classList.remove('message-highlight');
+  }, 1500);
+}
+
+function createQuotedMessageElement(quoted) {
+  const card = document.createElement('div');
+  card.className = 'quoted-message';
+  card.setAttribute('role', 'button');
+  card.tabIndex = 0;
+
+  const senderLabel = toSafeText(quoted?.senderName || '').trim() || 'Participante';
+  const accentColor =
+    senderLabel === 'Tú'
+      ? '#00a884'
+      : getSenderColor(quoted?.senderJid || senderLabel);
+
+  card.style.borderLeftColor = accentColor;
+
+  const senderEl = document.createElement('div');
+  senderEl.className = 'quoted-sender';
+  senderEl.style.color = accentColor;
+  senderEl.textContent = senderLabel;
+
+  const textEl = document.createElement('div');
+  textEl.className = 'quoted-text';
+  textEl.textContent = toSafeText(quoted?.text || '') || '💬 Mensaje';
+
+  card.append(senderEl, textEl);
+
+  const handleJump = (event) => {
+    event.stopPropagation();
+    if (quoted?.id) {
+      jumpToQuotedMessage(quoted.id);
+    }
+  };
+  card.addEventListener('click', handleJump);
+  card.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      handleJump(event);
+    }
+  });
+
+  return card;
+}
+
 function renderMessageBubble(msg) {
   if (msg?.type === 'album') {
     return renderAlbumBubble(msg);
@@ -1411,6 +1478,9 @@ function renderMessageBubble(msg) {
   }
   if (senderHeader) {
     bubble.appendChild(senderHeader);
+  }
+  if (msg.quoted) {
+    bubble.appendChild(createQuotedMessageElement(msg.quoted));
   }
 
   const safeText = toSafeText(msg.text);
