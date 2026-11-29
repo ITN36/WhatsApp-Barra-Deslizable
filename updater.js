@@ -26,6 +26,8 @@ const TEMP_DIR = path.join(__dirname, '.update_tmp');
 // Archivos y carpetas locales que NUNCA se sobrescriben al actualizar
 const PROTECTED_ENTRIES = new Set([
   'auth_info_baileys',
+  'session_cache.json',
+  'session_cache.json.tmp',
   'runtime',
   'node_modules',
   '.git',
