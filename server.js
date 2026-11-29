@@ -171,6 +171,7 @@ let activeSocket = null;
 let reconnectTimer = null;
 let updateCheckInterval = null;
 let reconnectAttempts = 0;
+let isConnecting = false;
 let isShuttingDown = false;
 let isLoggingOut = false;
 
@@ -1796,11 +1797,7 @@ io.on('connection', (socket) => {
         } catch {
           // El socket ya puede encontrarse cerrado al solicitar logout
         }
-        try {
-          previousSocket.ws?.close();
-        } catch {
-          // Ignorar errores al cerrar WebSocket residual
-        }
+        teardownSocket(previousSocket);
       }
 
       clearStore();
@@ -1839,13 +1836,45 @@ io.on('connection', (socket) => {
   });
 });
 
+const RECONNECT_BACKOFF_STEPS_MS = [2000, 5000, 10000];
+
 function getNextReconnectDelayMs(attempt) {
-  const exponential = BASE_RECONNECT_DELAY_MS * Math.pow(2, attempt);
-  return Math.min(MAX_RECONNECT_DELAY_MS, exponential);
+  const index = Math.min(Math.max(attempt, 0), RECONNECT_BACKOFF_STEPS_MS.length - 1);
+  return RECONNECT_BACKOFF_STEPS_MS[index];
+}
+
+/**
+ * Cierra de forma segura un socket de Baileys: elimina listeners y cierra el WebSocket sin cerrar sesión.
+ */
+function teardownSocket(sock) {
+  if (!sock) {
+    return;
+  }
+  try {
+    sock.ev?.removeAllListeners?.();
+  } catch {
+    // Ignorar errores al limpiar listeners
+  }
+  try {
+    sock.ws?.removeAllListeners?.('error');
+    sock.ws?.on?.('error', () => {});
+  } catch {
+    // Ignorar errores al blindar el WebSocket
+  }
+  try {
+    sock.end?.(undefined);
+  } catch {
+    // Ignorar si el socket ya estaba cerrado
+  }
+  try {
+    sock.ws?.close?.();
+  } catch {
+    // Ignorar errores al cerrar WebSocket residual
+  }
 }
 
 function scheduleReconnect(reasonCode = null) {
-  if (isShuttingDown || isLoggingOut || reconnectTimer) {
+  if (isShuttingDown || isLoggingOut || reconnectTimer || isConnecting) {
     return;
   }
 
@@ -1880,10 +1909,35 @@ function clearAuthState() {
 }
 
 async function startWhatsApp() {
-  if (sessionState.connectionState !== 'reconnecting') {
-    emitConnectionState('connecting');
+  // Instancia única: nunca permitir dos conexiones de Baileys simultáneas
+  if (isConnecting || isShuttingDown) {
+    return;
   }
+  isConnecting = true;
 
+  try {
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+
+    if (activeSocket) {
+      const previous = activeSocket;
+      activeSocket = null;
+      teardownSocket(previous);
+    }
+
+    if (sessionState.connectionState !== 'reconnecting') {
+      emitConnectionState('connecting');
+    }
+
+    await connectWhatsAppSocket();
+  } finally {
+    isConnecting = false;
+  }
+}
+
+async function connectWhatsAppSocket() {
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
 
   let version;
@@ -2169,6 +2223,12 @@ async function startWhatsApp() {
       const statusCode = lastDisconnect?.error?.output?.statusCode;
       const isLoggedOut = statusCode === DisconnectReason.loggedOut;
 
+      // Libera este socket para que jamás convivan dos instancias de Baileys
+      if (sock === activeSocket) {
+        activeSocket = null;
+      }
+      teardownSocket(sock);
+
       if (isLoggedOut) {
         reconnectAttempts = 0;
         sessionState.loggedOut = true;
@@ -2190,6 +2250,8 @@ async function startWhatsApp() {
           loggedOut: true,
           message: 'Sesión cerrada. Se requiere nueva vinculación.',
         });
+        // Solo tras un 401 real se reinicia el flujo para mostrar un QR nuevo
+        scheduleReconnect(statusCode);
       } else {
         const isRecoverable =
           statusCode === DisconnectReason.connectionLost ||
@@ -2200,7 +2262,7 @@ async function startWhatsApp() {
         console.warn(
           `[WhatsApp] Conexión cerrada (código: ${statusCode ?? 'desconocido'}${
             isRecoverable ? ', recuperable' : ''
-          }). Manteniendo credenciales y reconectando...`
+          }). Conservando auth_info_baileys/ y reconectando...`
         );
         io.emit('status', { connected: false, reconnecting: true });
         scheduleReconnect(statusCode ?? null);
