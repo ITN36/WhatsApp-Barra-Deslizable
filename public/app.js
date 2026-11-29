@@ -29,6 +29,7 @@ const elements = {
   messagesContainer: document.getElementById('messages-container'),
   imagePreviewBar: document.getElementById('image-preview-bar'),
   imagePreviewThumb: document.getElementById('image-preview-thumb'),
+  videoPreviewThumb: document.getElementById('video-preview-thumb'),
   imagePreviewName: document.getElementById('image-preview-name'),
   btnCancelImage: document.getElementById('btn-cancel-image'),
   imageFileInput: document.getElementById('image-file-input'),
@@ -56,6 +57,7 @@ const elements = {
 
 const MAX_CLIENT_IMAGE_BYTES = 12 * 1024 * 1024;
 const MAX_CLIENT_AUDIO_BYTES = 16 * 1024 * 1024;
+const MAX_CLIENT_VIDEO_BYTES = 45 * 1024 * 1024;
 const ALBUM_GROUP_WINDOW_MS = 30000;
 const CHATS_PAGE_SIZE = 15;
 const SENDER_PALETTE = [
@@ -112,6 +114,7 @@ const state = {
   reloadingAfterUpdate: false,
   updateDismissed: false,
   pendingImage: null,
+  pendingVideo: null,
   chatImages: [],
   currentImageIndex: -1,
   lightboxRetriedIds: new Set(),
@@ -240,11 +243,19 @@ function resetDropZone() {
 
 function clearPendingImage() {
   state.pendingImage = null;
+  state.pendingVideo = null;
   if (elements.imagePreviewBar) {
     elements.imagePreviewBar.hidden = true;
   }
   if (elements.imagePreviewThumb) {
     elements.imagePreviewThumb.removeAttribute('src');
+    elements.imagePreviewThumb.hidden = false;
+  }
+  if (elements.videoPreviewThumb) {
+    elements.videoPreviewThumb.pause();
+    elements.videoPreviewThumb.removeAttribute('src');
+    elements.videoPreviewThumb.load();
+    elements.videoPreviewThumb.hidden = true;
   }
   if (elements.imageFileInput) {
     elements.imageFileInput.value = '';
@@ -252,12 +263,72 @@ function clearPendingImage() {
   elements.messageInput.placeholder = DEFAULT_INPUT_PLACEHOLDER;
 }
 
+function stageVideoFile(file) {
+  if (!file || !state.selectedChatId || !state.connected) {
+    return;
+  }
+  if (file.size > MAX_CLIENT_VIDEO_BYTES) {
+    const notice = 'El video supera el límite máximo permitido de 45 MB.';
+    elements.activeChatSubtitle.textContent = notice;
+    alert(notice);
+    return;
+  }
+
+  const reader = new FileReader();
+  reader.onload = () => {
+    const dataUrl = typeof reader.result === 'string' ? reader.result : '';
+    if (!isSafeVideoDataUrl(dataUrl)) {
+      elements.activeChatSubtitle.textContent = 'Formato de video no compatible.';
+      return;
+    }
+
+    const base64Index = dataUrl.indexOf(',');
+    const base64Data = base64Index >= 0 ? dataUrl.slice(base64Index + 1) : '';
+    if (!base64Data) {
+      return;
+    }
+
+    clearPendingImage();
+    state.pendingVideo = {
+      dataUrl,
+      base64Data,
+      mimetype: file.type || 'video/mp4',
+      name: file.name || 'video.mp4',
+    };
+
+    if (elements.imagePreviewThumb) {
+      elements.imagePreviewThumb.hidden = true;
+      elements.imagePreviewThumb.removeAttribute('src');
+    }
+    if (elements.videoPreviewThumb) {
+      elements.videoPreviewThumb.hidden = false;
+      elements.videoPreviewThumb.src = dataUrl;
+    }
+    if (elements.imagePreviewName) {
+      elements.imagePreviewName.textContent = `🎥 ${toSafeText(state.pendingVideo.name)}`;
+    }
+    if (elements.imagePreviewBar) {
+      elements.imagePreviewBar.hidden = false;
+    }
+
+    elements.messageInput.placeholder =
+      'Añade un comentario opcional... (Enter envía el video)';
+    elements.messageInput.focus();
+  };
+  reader.readAsDataURL(file);
+}
+
 function stageImageFile(file) {
   if (!file || !state.selectedChatId || !state.connected) {
     return;
   }
+  if (file.type && file.type.startsWith('video/')) {
+    stageVideoFile(file);
+    return;
+  }
   if (!file.type || !file.type.startsWith('image/')) {
-    elements.activeChatSubtitle.textContent = 'Solo se permiten archivos de imagen.';
+    elements.activeChatSubtitle.textContent =
+      'Solo se permiten archivos de imagen o video.';
     return;
   }
   if (file.size > MAX_CLIENT_IMAGE_BYTES) {
@@ -279,6 +350,7 @@ function stageImageFile(file) {
       return;
     }
 
+    clearPendingImage();
     state.pendingImage = {
       dataUrl,
       base64Data,
@@ -286,7 +358,11 @@ function stageImageFile(file) {
       name: file.name || 'Imagen del portapapeles',
     };
 
+    if (elements.videoPreviewThumb) {
+      elements.videoPreviewThumb.hidden = true;
+    }
     if (elements.imagePreviewThumb) {
+      elements.imagePreviewThumb.hidden = false;
       elements.imagePreviewThumb.src = dataUrl;
     }
     if (elements.imagePreviewName) {
@@ -306,7 +382,7 @@ function stageImageFile(file) {
 function getRealCaption(text) {
   const safe = toSafeText(text);
   const trimmed = safe.trim();
-  return trimmed && trimmed !== '📷 Imagen' ? safe : '';
+  return trimmed && trimmed !== '📷 Imagen' && trimmed !== '🎥 Video' ? safe : '';
 }
 
 function sortMessagesChronologically(messages = []) {
@@ -2102,6 +2178,37 @@ function submitMessage() {
     return;
   }
 
+  if (state.pendingVideo) {
+    const pending = state.pendingVideo;
+    const clientTempId = `tmp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
+    appendMessage({
+      id: clientTempId,
+      fromMe: true,
+      type: 'video',
+      text,
+      mediaUrl: pending.dataUrl,
+      mimetype: pending.mimetype,
+      gifPlayback: false,
+      timestamp: Date.now(),
+      status: 'pending',
+    });
+
+    socket.emit('message:send-video', {
+      chatId: state.selectedChatId,
+      base64Data: pending.base64Data,
+      mimetype: pending.mimetype,
+      caption: text,
+      clientTempId,
+    });
+
+    clearPendingImage();
+    elements.messageInput.value = '';
+    autoResizeMessageInput();
+    elements.messageInput.focus();
+    return;
+  }
+
   if (state.pendingImage) {
     const pending = state.pendingImage;
     const clientTempId = `tmp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -2541,10 +2648,12 @@ elements.chatMain?.addEventListener('drop', (event) => {
     return;
   }
 
-  const imageFile = files.find(
-    (file) => file?.type && file.type.startsWith('image/')
+  const mediaFile = files.find(
+    (file) =>
+      file?.type &&
+      (file.type.startsWith('image/') || file.type.startsWith('video/'))
   );
-  stageImageFile(imageFile || files[0]);
+  stageImageFile(mediaFile || files[0]);
 });
 
 elements.btnCloseLightbox?.addEventListener('click', closeImageLightbox);
