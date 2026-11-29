@@ -2236,11 +2236,12 @@ function resolveQuotedPayload(chatId, quotedMessageId) {
       };
       respond(confirmation);
 
-      if (saved.added) {
+      if (saved.added || saved.updated) {
         io.emit('message:new', {
           chatId,
           message: saved.message,
           chat: saved.chat,
+          clientTempId,
         });
       }
       emitChatsUpdate();
@@ -2354,11 +2355,12 @@ function resolveQuotedPayload(chatId, quotedMessageId) {
       };
       respond(confirmation);
 
-      if (saved.added) {
+      if (saved.added || saved.updated) {
         io.emit('message:new', {
           chatId,
           message: saved.message,
           chat: saved.chat,
+          clientTempId,
         });
       }
       emitChatsUpdate();
@@ -2631,11 +2633,12 @@ function resolveQuotedPayload(chatId, quotedMessageId) {
       };
       respond(confirmation);
 
-      if (saved.added) {
+      if (saved.added || saved.updated) {
         io.emit('message:new', {
           chatId,
           message: saved.message,
           chat: saved.chat,
+          clientTempId,
         });
       }
       emitChatsUpdate();

@@ -2515,12 +2515,32 @@ function submitMessage() {
     status: 'pending',
   });
 
-  socket.emit('message:send', {
-    chatId: state.selectedChatId,
-    text,
-    quotedMessageId: activeReply?.id || null,
-    clientTempId,
-  });
+  const targetChatId = state.selectedChatId;
+  socket.emit(
+    'message:send',
+    {
+      chatId: targetChatId,
+      text,
+      quotedMessageId: activeReply?.id || null,
+      clientTempId,
+    },
+    (result) => {
+      if (state.selectedChatId !== targetChatId) {
+        return;
+      }
+      if (result?.ok) {
+        updateRenderedMessageAck(
+          clientTempId,
+          result.message?.id || result.messageId || null,
+          result.status || result.message?.status || 'sent'
+        );
+      } else {
+        updateRenderedMessageAck(clientTempId, null, 'error', {
+          errorMessage: result?.error || 'No se pudo enviar el mensaje.',
+        });
+      }
+    }
+  );
 
   clearReplyingTo();
 
