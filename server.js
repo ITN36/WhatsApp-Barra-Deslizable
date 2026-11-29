@@ -57,6 +57,7 @@ import {
   RESTART_EXIT_CODE,
   applyUpdate,
   checkForUpdates,
+  getCurrentReleaseNotes,
   getCurrentVersion,
 } from './updater.js';
 
@@ -183,6 +184,8 @@ let updateState = {
   currentVersion: getCurrentVersion(),
   latestVersion: getCurrentVersion(),
   updateAvailable: false,
+  releaseNotes: getCurrentReleaseNotes(),
+  currentReleaseNotes: getCurrentReleaseNotes(),
   checkedAt: null,
 };
 
@@ -211,10 +214,18 @@ app.get('/api/version', (_req, res) => {
 
 async function refreshUpdateState({ notifyClients = true } = {}) {
   const result = await checkForUpdates();
+  const currentReleaseNotes = getCurrentReleaseNotes();
+  const remoteNotes = Array.isArray(result.releaseNotes)
+    ? result.releaseNotes
+    : [];
   updateState = {
     currentVersion: result.currentVersion,
     latestVersion: result.latestVersion,
     updateAvailable: Boolean(result.updateAvailable),
+    releaseNotes: result.updateAvailable
+      ? remoteNotes
+      : currentReleaseNotes,
+    currentReleaseNotes,
     checkedAt: result.checkedAt,
   };
 

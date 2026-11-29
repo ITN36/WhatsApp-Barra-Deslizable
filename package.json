@@ -1,7 +1,14 @@
 {
   "name": "whatsapp-barra-deslizable",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Cliente web personal de WhatsApp optimizado para pantalla dividida",
+  "releaseNotes": [
+    "Notas de voz y audios: graba desde el micrófono o reproduce audios directo en el chat.",
+    "Videos y GIFs: reproducción en burbuja, descarga bajo demanda y envío con texto.",
+    "Arrastrar y soltar (Drag & Drop): suelta imágenes o videos directo en la conversación.",
+    "Grupos y agenda: nombres con color por remitente en grupos y mejor resolución de contactos.",
+    "Carga instantánea y caché en disco: historial inmediato, media_cache/ y reintento manual."
+  ],
   "repository": {
     "type": "git",
     "url": "https://github.com/ITN36/Whatsapp-Barra-Deslizable.git"

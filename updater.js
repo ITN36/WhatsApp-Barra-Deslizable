@@ -44,11 +44,29 @@ function readLocalPackageJson() {
   return JSON.parse(readFileSync(pkgPath, 'utf8'));
 }
 
+function sanitizeReleaseNotes(notes) {
+  if (!Array.isArray(notes)) {
+    return [];
+  }
+  return notes
+    .filter((item) => typeof item === 'string' && item.trim().length > 0)
+    .map((item) => item.trim())
+    .slice(0, 10);
+}
+
 export function getCurrentVersion() {
   try {
     return readLocalPackageJson().version || '1.0.0';
   } catch {
     return '1.0.0';
+  }
+}
+
+export function getCurrentReleaseNotes() {
+  try {
+    return sanitizeReleaseNotes(readLocalPackageJson().releaseNotes);
+  } catch {
+    return [];
   }
 }
 
@@ -119,11 +137,13 @@ export async function checkForUpdates() {
     const remotePkg = await response.json();
     const latestVersion = remotePkg?.version || currentVersion;
     const updateAvailable = compareVersions(latestVersion, currentVersion) > 0;
+    const releaseNotes = sanitizeReleaseNotes(remotePkg?.releaseNotes);
 
     return {
       currentVersion,
       latestVersion,
       updateAvailable,
+      releaseNotes,
       repoSlug,
       checkedAt: Date.now(),
     };
@@ -132,6 +152,7 @@ export async function checkForUpdates() {
       currentVersion,
       latestVersion: currentVersion,
       updateAvailable: false,
+      releaseNotes: getCurrentReleaseNotes(),
       repoSlug,
       checkedAt: Date.now(),
       error: error.message,
