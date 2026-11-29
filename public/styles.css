@@ -966,17 +966,24 @@ body {
 }
 
 .message-sender {
+  display: block;
+  flex-shrink: 0;
+  max-width: 100%;
   font-size: 0.78rem;
   font-weight: 600;
   line-height: 1.2;
-  margin-bottom: 3px;
+  margin-bottom: 4px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
 .message-bubble.has-image .message-sender {
-  padding: 0.12rem 0.35rem 0.15rem;
+  padding: 0.12rem 0.35rem 0.1rem;
+}
+
+.message-bubble.has-audio .message-sender {
+  padding: 0 0.15rem;
 }
 
 .message-text {

@@ -1000,18 +1000,22 @@ function getSenderColor(senderKey) {
 }
 
 function createMessageSenderElement(msg) {
-  if (
-    !state.selectedChatId?.endsWith('@g.us') ||
-    msg?.fromMe ||
-    !msg?.senderName
-  ) {
+  const isGroup = Boolean(
+    state.selectedChatId && state.selectedChatId.endsWith('@g.us')
+  );
+  if (!isGroup || msg?.fromMe) {
     return null;
   }
 
+  const displayName =
+    toSafeText(msg?.senderName).trim() ||
+    toSafeText(msg?.pushName).trim() ||
+    'Participante';
+
   const senderEl = document.createElement('div');
   senderEl.className = 'message-sender';
-  senderEl.textContent = toSafeText(msg.senderName);
-  senderEl.style.color = getSenderColor(msg.senderJid || msg.senderName);
+  senderEl.textContent = displayName;
+  senderEl.style.color = getSenderColor(msg?.senderJid || displayName);
   return senderEl;
 }
 
@@ -1209,6 +1213,22 @@ function renderMessageBubble(msg) {
   bubble.appendChild(metaEl);
   row.appendChild(bubble);
   return row;
+}
+
+function updateRenderedMessageSender(msg) {
+  if (!msg?.id || !state.selectedChatId?.endsWith('@g.us') || msg.fromMe) {
+    return;
+  }
+  const displayName =
+    toSafeText(msg.senderName).trim() ||
+    toSafeText(msg.pushName).trim() ||
+    'Participante';
+  const row = findMessageRowByIds([msg.id]);
+  const senderEl = row?.querySelector('.message-sender');
+  if (senderEl) {
+    senderEl.textContent = displayName;
+    senderEl.style.color = getSenderColor(msg.senderJid || displayName);
+  }
 }
 
 function findMediaContainerByMessageId(messageId) {
@@ -2815,8 +2835,13 @@ socket.on('chat:history', ({ chatId, messages, hasMore, isLiveRefresh, syncing }
 
     if (!isNearBottom) {
       for (const msg of incoming) {
-        if (msg?.id && !state.renderedMessageIds.has(msg.id)) {
+        if (!msg?.id) {
+          continue;
+        }
+        if (!state.renderedMessageIds.has(msg.id)) {
           appendMessage(msg);
+        } else {
+          updateRenderedMessageSender(msg);
         }
       }
       return;
