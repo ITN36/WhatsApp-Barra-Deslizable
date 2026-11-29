@@ -4,13 +4,18 @@ Cliente web personal y ligero de WhatsApp para ejecución estrictamente local (`
 
 ## Características principales
 
-- **Sin base de datos:** historial reciente en memoria RAM (hasta 200 mensajes activos por chat, paginados de 30 en 30, y lista de chats paginada de 15 en 15) con respaldo ligero en `session_cache.json` (últimos 50 mensajes por chat, sin guardar imágenes Base64 pesadas) para arrancar al instante tras reiniciar.
-- **Sincronización de historial estilo WhatsApp Web:** utiliza perfil `['Windows', 'Chrome', ...]` (`Browsers.windows('Chrome')`) con `syncFullHistory: true` para recibir conversaciones previas, contactos, nombres de grupos e historial bajo demanda al hacer scroll hacia arriba.
-- **Resolución inteligente de contactos (`@lid` + agenda):** cruza identificadores `@lid` y `@s.whatsapp.net`, priorizando siempre el nombre guardado en tu agenda sobre `verifiedName`, `pushName` o el número formateado limpio.
+- **Sin base de datos:** historial reciente en memoria RAM (hasta 200 mensajes activos por chat, paginados de 30 en 30, y lista de chats paginada de 15 en 15) con respaldo atómico en `session_cache.json` usando `BufferJSON` y carga inmediata *text-first* al cambiar de chat.
+- **Sincronización de historial estilo WhatsApp Web:** utiliza perfil `['Windows', 'Chrome', ...]` (`Browsers.windows('Chrome')`) con `syncFullHistory: true`, ciclo de socket único resistente a suspensiones/reconexiones e historial bajo demanda al hacer scroll hacia arriba.
+- **Resolución inteligente de contactos y grupos (`@lid` + `521`/`52`):** cruza identificadores `@lid`, `@s.whatsapp.net` y prefijos `521`/`52`, priorizando siempre el nombre guardado en tu agenda (`contact.name`) y mostrando nombres con color en mensajes recibidos dentro de grupos.
 - **Buscador global y caché de sesión:** filtra chats directamente en memoria completa del backend (`chats:search`) sin limitarse a los primeros 15 chats visibles en pantalla.
-- **Galería multimedia, álbumes y visor interactivo:** agrupa ráfagas de imágenes consecutivas en cuadrículas estilo álbum `2×2`, descarga imágenes bajo demanda con miniatura progresiva y ofrece un *lightbox* cronológico con **zoom interactivo (`1x`–`4x`, rueda del ratón, doble clic, controles `+` / `−` / `100%`)** y **arrastre (*pan*)**.
-- **Persistencia local mínima y segura:** las credenciales (`auth_info_baileys/`) y el caché (`session_cache.json`) permanecen únicamente en tu equipo y están excluidos de Git.
-- **Auto-actualización integrada desde GitHub:** detecta nuevas versiones publicadas en `main` y actualiza el código desde la interfaz sin borrar `auth_info_baileys/` ni `session_cache.json`.
+- **Notas de voz, videos, álbumes y visor interactivo:**
+  - Grabación nativa de notas de voz con el micrófono (`MediaRecorder`) y reproductor compacto en modo oscuro.
+  - Recepción y envío de videos y GIFs sin requerir `ffmpeg` (descarga bajo demanda sobre miniaturas con duración).
+  - Arrastrar y soltar (*Drag & Drop*) imágenes o videos desde el explorador de Windows directamente sobre la conversación.
+  - Agrupación de ráfagas de imágenes en álbumes `2×2` y *lightbox* cronológico con zoom (`1x`–`4x`, rueda del ratón, doble clic, `+` / `−` / `100%`) y arrastre (*pan*).
+- **Caché local persistente (`media_cache/`) y reintento manual:** imágenes, audios y videos descargados o enviados se guardan en disco local (`/media-cache/...`) protegidos entre reinicios, con reintento manual (`↻ Reintentar`) si falla una descarga temporal.
+- **Persistencia local mínima y segura:** las credenciales (`auth_info_baileys/`), `media_cache/` y el caché (`session_cache.json`) permanecen únicamente en tu equipo y están excluidos de Git.
+- **Auto-actualización con novedades integrada desde GitHub:** detecta nuevas versiones publicadas en `main`, permite consultar **Ver novedades** antes de actualizar, muestra el resumen tras reiniciar y conserva `auth_info_baileys/`, `media_cache/` y `session_cache.json`.
 - **Interfaz responsiva oscura:** CSS Grid nativo sin frameworks pesados ni CDNs externos, optimizada para ventanas de `360px` a `650px` sin scroll horizontal.
 
 ---
@@ -172,14 +177,18 @@ Remove-Item "$env:LOCALAPPDATA\WhatsAppLocal" -Recurse -Force -ErrorAction Silen
 | **Alternar barra lateral** | Botón de panel en el encabezado superior o atajo `Ctrl + B` (`Cmd + B` en macOS). |
 | **Cerrar conversación / visor** | Tecla `Escape`: cierra el visor de imagen si está abierto; si no, cierra el chat activo y despliega automáticamente la barra de chats en modo pantalla dividida (`<= 650px`). |
 | **Auto-colapso inteligente** | En ventanas estrechas (`<= 650px`), al abrir una conversación la barra lateral se oculta automáticamente para dar el 100% del ancho al chat. |
-| **Enviar mensaje / salto de línea** | `Enter` envía el mensaje (o la imagen en vista previa); `Shift + Enter` inserta un salto de línea. |
-| **Enviar imágenes** | Botón de clip junto al cuadro de texto o pega cualquier captura/imagen con `Ctrl + V` directamente en el input. |
+| **Enviar mensaje / salto de línea** | `Enter` envía el mensaje (o imagen/video en vista previa); `Shift + Enter` inserta un salto de línea. |
+| **Enviar imágenes o videos** | Botón de clip junto al cuadro de texto, arrastra y suelta (*Drag & Drop*) desde tu computadora o pega imágenes con `Ctrl + V` directo en el input. |
+| **Enviar notas de voz** | Botón de micrófono junto al cuadro de texto para grabar con temporizador, cancelar o enviar directo. |
+| **Descargar o reintentar medios** | Los videos muestran su miniatura y duración para descargarse al hacer clic (`▶ Cargar video`); cualquier medio con error temporal incluye botón `↻ Reintentar`. |
 | **Visor de galería (Zoom / Pan)** | Haz clic en cualquier imagen para abrir el carrusel cronológico. Usa `←` / `→` para navegar, rueda del ratón o `+` / `−` / `0` para zoom (`1x`–`4x`), doble clic (`1x` ↔ `2.5x`) y arrastra con el cursor cuando esté ampliada. |
-| **Cerrar sesión limpia** | Botón de salida en el panel lateral: desvincula el dispositivo, limpia memoria RAM y elimina `auth_info_baileys/` y `session_cache.json` para generar un nuevo QR. |
+| **Cerrar sesión limpia** | Botón de salida en el panel lateral: desvincula el dispositivo, limpia memoria RAM, `media_cache/`, `auth_info_baileys/` y `session_cache.json` para generar un nuevo QR. |
 
 ## Actualización de versiones
 
-Cuando se publique una nueva versión en `main`, aparecerá un aviso discreto dentro de la app (**`Nueva versión vX.Y.Z disponible — [Actualizar]`**). También puedes buscar manualmente desde el botón **Buscar actualizaciones** en la parte inferior de la barra lateral. La actualización conserva automáticamente `auth_info_baileys/` y `session_cache.json`.
+Cuando se publique una nueva versión en `main`, aparecerá un aviso discreto dentro de la app (**`Nueva versión vX.Y.Z disponible — [Ver novedades] [Actualizar]`**). Al terminar de actualizar y reiniciar, la barra mostrará un resumen con las novedades instaladas. También puedes buscar manualmente desde el botón **Buscar actualizaciones** en la parte inferior de la barra lateral. La actualización conserva automáticamente `auth_info_baileys/`, `media_cache/` y `session_cache.json`.
+
+Consulta el detalle completo de cada versión en [CHANGELOG.md](CHANGELOG.md).
 
 Si instalaste con Git manualmente:
 
@@ -193,12 +202,13 @@ node server.js
 
 ```text
 ├── server.js          # Servidor HTTP local (Express + Socket.io + Baileys)
-├── store.js           # Almacén en memoria RAM y caché session_cache.json
-├── updater.js         # Auto-actualizador desde GitHub (protege auth_info_baileys/ y session_cache.json)
+├── store.js           # Almacén en memoria RAM, caché session_cache.json y media_cache/
+├── updater.js         # Auto-actualizador desde GitHub (protege auth_info_baileys/, media_cache/ y session_cache.json)
+├── CHANGELOG.md       # Historial de cambios por versión
 ├── public/
-│   ├── index.html     # Maquetación semántica, overlay QR, previsualización y visor con zoom
-│   ├── styles.css     # Tema oscuro responsivo, álbumes 2×2, drawer 60fps y lightbox
-│   └── app.js         # Cliente Socket.io, scroll infinito, búsqueda, gestos y visor interactivo
-├── package.json       # Configuración ESM y script npm start
-└── .gitignore         # Excluye node_modules/, auth_info_baileys/, session_cache.json y .env
+│   ├── index.html     # Maquetación semántica, overlay QR, Drag & Drop, previsualización y visor con zoom
+│   ├── styles.css     # Tema oscuro responsivo, álbumes 2×2, reproductores audio/video y lightbox
+│   └── app.js         # Cliente Socket.io, grabadora de voz, Drag & Drop, gestos y visor interactivo
+├── package.json       # Configuración ESM, versión actual y releaseNotes
+└── .gitignore         # Excluye node_modules/, auth_info_baileys/, session_cache.json, media_cache/ y .env
 ```
