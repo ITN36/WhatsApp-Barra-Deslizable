@@ -15,6 +15,7 @@ import makeWASocket, {
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import QRCode from 'qrcode';
+import ffmpegPath from 'ffmpeg-static';
 import {
   CHATS_PAGE_SIZE,
   MESSAGES_PAGE_SIZE,
@@ -680,6 +681,124 @@ function parseIncomingAudioPayload(
     mimetype,
     mediaUrl: `data:${mimetype};base64,${buffer.toString('base64')}`,
   };
+}
+
+/**
+ * Transcodifica un buffer de audio (ej. WebM/Opus de Chrome/Brave) a contenedor Ogg/Opus real
+ * usando el binario portable de ffmpeg-static. Si ya inicia con `OggS`, lo devuelve sin reconvertir.
+ */
+export async function convertAudioToOggOpus(inputBuffer, timeoutMs = 15000) {
+  if (!Buffer.isBuffer(inputBuffer) || inputBuffer.length === 0) {
+    throw new Error('Buffer de audio vacío para transcodificar.');
+  }
+
+  if (
+    inputBuffer.length >= 4 &&
+    inputBuffer.subarray(0, 4).toString('ascii') === 'OggS'
+  ) {
+    return inputBuffer;
+  }
+
+  if (!ffmpegPath) {
+    throw new Error('No se encontró el binario de ffmpeg-static.');
+  }
+
+  return new Promise((resolve, reject) => {
+    const args = [
+      '-i',
+      'pipe:0',
+      '-c:a',
+      'libopus',
+      '-b:a',
+      '32k',
+      '-vbr',
+      'on',
+      '-ac',
+      '1',
+      '-ar',
+      '48000',
+      '-f',
+      'ogg',
+      'pipe:1',
+    ];
+
+    const proc = spawn(ffmpegPath, args, {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    let settled = false;
+
+    const timer = setTimeout(() => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      proc.kill('SIGKILL');
+      reject(
+        new Error(
+          `Timeout (${timeoutMs}ms) al transcodificar audio a Ogg/Opus.`
+        )
+      );
+    }, timeoutMs);
+
+    proc.stdout.on('data', (chunk) => {
+      stdoutChunks.push(chunk);
+    });
+
+    proc.stderr.on('data', (chunk) => {
+      stderrChunks.push(chunk);
+    });
+
+    proc.on('error', (err) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      reject(new Error(`Error al iniciar FFmpeg: ${err.message}`));
+    });
+
+    proc.stdin.on('error', (err) => {
+      if (!settled && err?.code !== 'EPIPE') {
+        console.warn('[AUDIO WARN] Error en stdin de FFmpeg:', err.message);
+      }
+    });
+
+    proc.on('close', (code) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+
+      const stderrText = Buffer.concat(stderrChunks).toString('utf8').trim();
+      if (code !== 0) {
+        const tail = stderrText.split(/\r?\n/).slice(-3).join(' | ');
+        console.error(`[AUDIO ERROR] FFmpeg terminó con código ${code}: ${tail}`);
+        reject(new Error(`FFmpeg falló (código ${code}): ${tail || 'sin detalle'}`));
+        return;
+      }
+
+      const outputBuffer = Buffer.concat(stdoutChunks);
+      if (
+        outputBuffer.length < 4 ||
+        outputBuffer.subarray(0, 4).toString('ascii') !== 'OggS'
+      ) {
+        console.error(
+          `[AUDIO ERROR] Salida FFmpeg inválida (${outputBuffer.length}B): ${stderrText}`
+        );
+        reject(new Error('La salida transcodificada no tiene cabecera OggS válida.'));
+        return;
+      }
+
+      resolve(outputBuffer);
+    });
+
+    proc.stdin.end(inputBuffer);
+  });
 }
 
 function parseIncomingVideoPayload(base64Data, fallbackMime = 'video/mp4') {
@@ -2083,9 +2202,12 @@ io.on('connection', (socket) => {
     );
 
     try {
+      const oggBuffer = await convertAudioToOggOpus(parsed.buffer);
+      const oggMimetype = 'audio/ogg; codecs=opus';
+
       const sentMsg = await activeSocket.sendMessage(chatId, {
-        audio: parsed.buffer,
-        mimetype: 'audio/ogg; codecs=opus',
+        audio: oggBuffer,
+        mimetype: oggMimetype,
         ptt: true,
         seconds: Math.max(1, Math.round(seconds || 1)),
       });
@@ -2100,7 +2222,7 @@ io.on('connection', (socket) => {
           sentMsg.key.id,
           sentMsg.message || {
             audioMessage: {
-              mimetype: 'audio/ogg; codecs=opus',
+              mimetype: oggMimetype,
               seconds,
               ptt: true,
             },
@@ -2109,8 +2231,8 @@ io.on('connection', (socket) => {
       }
 
       const audioUrlLight =
-        saveMediaToCache(realMessageId, parsed.buffer, parsed.mimetype) ||
-        parsed.mediaUrl;
+        saveMediaToCache(realMessageId, oggBuffer, oggMimetype) ||
+        `data:${oggMimetype};base64,${oggBuffer.toString('base64')}`;
 
       const saved = addMessage(chatId, {
         id: realMessageId,
@@ -2118,7 +2240,7 @@ io.on('connection', (socket) => {
         type: 'audio',
         text: '',
         mediaUrl: audioUrlLight,
-        mimetype: parsed.mimetype,
+        mimetype: oggMimetype,
         seconds,
         ptt: true,
         timestamp: sentMsg?.messageTimestamp ?? Date.now(),
