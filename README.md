@@ -31,8 +31,8 @@ winget install -e --id OpenJS.NodeJS.LTS --accept-package-agreements --accept-so
 
 *(No necesitas cerrar PowerShell; los siguientes pasos detectan automáticamente `C:\Program Files\nodejs`.)*
 
-### 2. Descargar la app e instalar dependencias (todo en un bloque)
-Copia y pega este bloque completo en PowerShell para descargar `main`, instalar dependencias de producción, registrar el arranque automático en segundo plano e instalar el ícono **WhatsApp** en el Escritorio (compatible incluso si el Escritorio está respaldado en OneDrive):
+### 2. Descargar la app e instalar dependencias (todo en un bloque, sin permisos de Administrador)
+Copia y pega este bloque completo en PowerShell para descargar `main`, instalar dependencias de producción, configurar el arranque automático oculto (en la carpeta **Inicio** del usuario, sin requerir Administrador), encender el servidor y crear el ícono **WhatsApp** en el Escritorio (compatible con Escritorio en OneDrive):
 
 ```powershell
 $dest = "$env:LOCALAPPDATA\WhatsAppLocal"
@@ -55,15 +55,22 @@ $npmCmd = Join-Path (Split-Path $nodeExe) "npm.cmd"
 Set-Location $dest
 & $npmCmd install --omit=dev --no-audit --no-fund
 
-# 3) Registrar arranque automático al iniciar sesión y encender el servidor ahora
-$action = New-ScheduledTaskAction -Execute $nodeExe -Argument "server.js" -WorkingDirectory $dest
-$trigger = New-ScheduledTaskTrigger -AtLogOn
-$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 0)
-Register-ScheduledTask -TaskName "WhatsAppLocalServer" -Action $action -Trigger $trigger -Settings $settings -Description "Servidor local de WhatsApp Barra Deslizable" -Force | Out-Null
-Start-ScheduledTask -TaskName "WhatsAppLocalServer"
+# 3) Configurar arranque automático en segundo plano (carpeta Inicio del usuario, sin Admin)
+$shell = New-Object -ComObject WScript.Shell
+$startup = $shell.SpecialFolders.Item("Startup")
+if (-not $startup) { $startup = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup" }
+New-Item -ItemType Directory -Path $startup -Force | Out-Null
+
+$safeNode = $nodeExe -replace "'", "''"
+$safeDest = $dest -replace "'", "''"
+$startupLink = $shell.CreateShortcut((Join-Path $startup "WhatsAppLocalServer.lnk"))
+$startupLink.TargetPath = "C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+$startupLink.Arguments = "-NoProfile -WindowStyle Hidden -Command `"Start-Process -FilePath '$safeNode' -ArgumentList 'server.js' -WorkingDirectory '$safeDest' -WindowStyle Hidden`""
+$startupLink.WorkingDirectory = $dest
+$startupLink.WindowStyle = 7
+$startupLink.Save()
 
 # 4) Crear acceso directo limpio en el Escritorio (modo ventana sin pestañas)
-$shell = New-Object -ComObject WScript.Shell
 $desktop = $shell.SpecialFolders.Item("Desktop")
 if (-not $desktop) { $desktop = [Environment]::GetFolderPath("Desktop") }
 if (-not $desktop) { $desktop = "$env:USERPROFILE\Desktop" }
@@ -82,7 +89,26 @@ if ($browser) {
 }
 $shortcut.Save()
 
-Write-Host "`nInstalación completa. Abre el ícono 'WhatsApp' en el Escritorio." -ForegroundColor Green
+# 5) Iniciar servidor ahora en segundo plano y comprobar que responde
+$serverUp = $false
+try {
+  $ping = Invoke-WebRequest -Uri "http://127.0.0.1:3000/health" -UseBasicParsing -TimeoutSec 2
+  $serverUp = ($ping.StatusCode -eq 200)
+} catch {}
+
+if (-not $serverUp) {
+  Start-Process -FilePath $nodeExe -ArgumentList "server.js" -WorkingDirectory $dest -WindowStyle Hidden
+  Start-Sleep -Seconds 2
+}
+
+try {
+  $health = Invoke-WebRequest -Uri "http://127.0.0.1:3000/health" -UseBasicParsing -TimeoutSec 5
+  if ($health.StatusCode -eq 200) {
+    Write-Host "`n[OK] Instalación completa y servidor activo en http://localhost:3000. Abre 'WhatsApp' en el Escritorio." -ForegroundColor Green
+  }
+} catch {
+  Write-Warning "La app quedó instalada en $dest, pero el puerto 3000 no respondió aún. Ejecuta 'node server.js' dentro de $dest para revisar la salida."
+}
 ```
 
 ### 3. Primer uso (usuario final)
@@ -94,10 +120,16 @@ Write-Host "`nInstalación completa. Abre el ícono 'WhatsApp' en el Escritorio.
 Si probaste en otra laptop y quieres dejarla limpia, ejecuta en PowerShell:
 
 ```powershell
+$shell = New-Object -ComObject WScript.Shell
+$startup = $shell.SpecialFolders.Item("Startup")
+if (-not $startup) { $startup = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup" }
+Remove-Item (Join-Path $startup "WhatsAppLocalServer.lnk") -Force -ErrorAction SilentlyContinue
+
 Stop-ScheduledTask -TaskName "WhatsAppLocalServer" -ErrorAction SilentlyContinue
 Unregister-ScheduledTask -TaskName "WhatsAppLocalServer" -Confirm:$false -ErrorAction SilentlyContinue
 Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" | Where-Object { $_.CommandLine -like "*WhatsAppLocal*server.js*" } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
-$desktop = (New-Object -ComObject WScript.Shell).SpecialFolders.Item("Desktop")
+
+$desktop = $shell.SpecialFolders.Item("Desktop")
 if (-not $desktop) { $desktop = [Environment]::GetFolderPath("Desktop") }
 if (-not $desktop) { $desktop = "$env:USERPROFILE\Desktop" }
 Remove-Item (Join-Path $desktop "WhatsApp.lnk") -Force -ErrorAction SilentlyContinue
