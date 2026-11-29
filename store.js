@@ -23,6 +23,7 @@ export const CHATS_PAGE_SIZE = 15;
 export const MESSAGES_PAGE_SIZE = 30;
 export const CACHE_MAX_MESSAGES_PER_CHAT = 50;
 export const CACHE_SAVE_DEBOUNCE_MS = 5000;
+export const MEDIA_RESCUE_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
 export const DEFAULT_CACHE_FILE = path.join(__dirname, 'session_cache.json');
 export const MEDIA_CACHE_DIR = path.join(__dirname, 'media_cache');
 export const MEDIA_CACHE_URL_PREFIX = '/media-cache/';
@@ -858,6 +859,9 @@ function sanitizeWAKey(rawKey) {
     id: rawKey.id,
     fromMe: Boolean(rawKey.fromMe),
     ...(rawKey.participant ? { participant: rawKey.participant } : {}),
+    ...(rawKey.participantAlt ? { participantAlt: rawKey.participantAlt } : {}),
+    ...(rawKey.participantPn ? { participantPn: rawKey.participantPn } : {}),
+    ...(rawKey.remoteJidAlt ? { remoteJidAlt: rawKey.remoteJidAlt } : {}),
   };
 }
 
@@ -1487,7 +1491,7 @@ export function attachMediaUrl(rawChatId, messageId, mediaUrl, mimetype = null) 
 }
 
 /**
- * Marca un archivo multimedia histórico como expirado y libera rawMsg para no reintentar descargas fallidas.
+ * Marca un archivo multimedia histórico como expirado conservando rawMsg para reintentos manuales.
  */
 export function markMediaExpired(rawChatId, messageId) {
   const chatId = canonicalizeChatId(rawChatId);
@@ -1506,10 +1510,36 @@ export function markMediaExpired(rawChatId, messageId) {
   }
 
   target.mediaExpired = true;
-  target.rawMsg = null;
   scheduleCacheSave();
 
   return sanitizeMessageForClient(target, chatId);
+}
+
+/**
+ * Limpia la bandera `mediaExpired` para permitir un reintento limpio desde `'media:retry'`.
+ */
+export function resetMediaExpired(rawChatId, messageId) {
+  const chatId = canonicalizeChatId(rawChatId);
+  if (!chatId || !messageId) {
+    return null;
+  }
+
+  const list = messagesMap.get(chatId);
+  if (!list) {
+    return null;
+  }
+
+  const target = list.find((msg) => msg.id === messageId);
+  if (!target) {
+    return null;
+  }
+
+  if (target.mediaExpired) {
+    target.mediaExpired = false;
+    scheduleCacheSave();
+  }
+
+  return target;
 }
 
 /**
@@ -1879,18 +1909,33 @@ function toBinaryBuffer(val) {
 }
 
 function compactRawMsgForCache(rawMsg) {
-  const mediaField = rawMsg?.message?.imageMessage
+  let msgBody = rawMsg?.message;
+  for (let depth = 0; depth < 4 && msgBody; depth += 1) {
+    if (msgBody.ephemeralMessage?.message) {
+      msgBody = msgBody.ephemeralMessage.message;
+    } else if (msgBody.viewOnceMessage?.message) {
+      msgBody = msgBody.viewOnceMessage.message;
+    } else if (msgBody.viewOnceMessageV2?.message) {
+      msgBody = msgBody.viewOnceMessageV2.message;
+    } else if (msgBody.documentWithCaptionMessage?.message) {
+      msgBody = msgBody.documentWithCaptionMessage.message;
+    } else {
+      break;
+    }
+  }
+
+  const mediaField = msgBody?.imageMessage
     ? 'imageMessage'
-    : rawMsg?.message?.audioMessage
+    : msgBody?.audioMessage
       ? 'audioMessage'
-      : rawMsg?.message?.videoMessage
+      : msgBody?.videoMessage
         ? 'videoMessage'
         : null;
   if (!rawMsg?.key || !mediaField) {
     return null;
   }
 
-  const mediaNode = rawMsg.message[mediaField];
+  const mediaNode = msgBody[mediaField];
   const baseFields = {
     url: mediaNode.url,
     directPath: mediaNode.directPath,
@@ -2208,6 +2253,17 @@ export function loadSessionCache(filePath = DEFAULT_CACHE_FILE) {
     }
 
     if (data?.messages && typeof data.messages === 'object') {
+      const nowMs = Date.now();
+      const shouldRescueExpiredFlag = (cachedMsg, restoredRaw) => {
+        if (!restoredRaw || !cachedMsg?.mediaExpired) {
+          return false;
+        }
+        const ts = normalizeTimestamp(cachedMsg.timestamp, {
+          fallbackNow: false,
+        });
+        return ts > 0 && nowMs - ts < MEDIA_RESCUE_MAX_AGE_MS;
+      };
+
       for (const [rawChatId, list] of Object.entries(data.messages)) {
         const chatId = canonicalizeChatId(rawChatId);
         if (!chatId || !Array.isArray(list)) {
@@ -2220,6 +2276,7 @@ export function loadSessionCache(filePath = DEFAULT_CACHE_FILE) {
           if (msg.type === 'image') {
             const restoredRaw = restoreCompactRawMsg(msg.rawMsg);
             const cachedMediaUrl = resolveCachedMediaUrl(msg);
+            const rescued = shouldRescueExpiredFlag(msg, restoredRaw);
             const saved = addMessage(chatId, {
               id: msg.id,
               fromMe: msg.fromMe,
@@ -2231,7 +2288,9 @@ export function loadSessionCache(filePath = DEFAULT_CACHE_FILE) {
               mediaExpired: cachedMediaUrl
                 ? false
                 : restoredRaw
-                  ? Boolean(msg.mediaExpired)
+                  ? rescued
+                    ? false
+                    : Boolean(msg.mediaExpired)
                   : true,
               rawMsg: cachedMediaUrl ? null : restoredRaw,
               senderJid: msg.senderJid,
@@ -2246,6 +2305,7 @@ export function loadSessionCache(filePath = DEFAULT_CACHE_FILE) {
           } else if (msg.type === 'audio') {
             const restoredRaw = restoreCompactRawMsg(msg.rawMsg);
             const cachedMediaUrl = resolveCachedMediaUrl(msg);
+            const rescued = shouldRescueExpiredFlag(msg, restoredRaw);
             const saved = addMessage(chatId, {
               id: msg.id,
               fromMe: msg.fromMe,
@@ -2258,7 +2318,9 @@ export function loadSessionCache(filePath = DEFAULT_CACHE_FILE) {
               mediaExpired: cachedMediaUrl
                 ? false
                 : restoredRaw
-                  ? Boolean(msg.mediaExpired)
+                  ? rescued
+                    ? false
+                    : Boolean(msg.mediaExpired)
                   : true,
               rawMsg: cachedMediaUrl ? null : restoredRaw,
               senderJid: msg.senderJid,
@@ -2273,6 +2335,7 @@ export function loadSessionCache(filePath = DEFAULT_CACHE_FILE) {
           } else if (msg.type === 'video') {
             const restoredRaw = restoreCompactRawMsg(msg.rawMsg);
             const cachedMediaUrl = resolveCachedMediaUrl(msg);
+            const rescued = shouldRescueExpiredFlag(msg, restoredRaw);
             const saved = addMessage(chatId, {
               id: msg.id,
               fromMe: msg.fromMe,
@@ -2286,7 +2349,9 @@ export function loadSessionCache(filePath = DEFAULT_CACHE_FILE) {
               mediaExpired: cachedMediaUrl
                 ? false
                 : restoredRaw
-                  ? Boolean(msg.mediaExpired)
+                  ? rescued
+                    ? false
+                    : Boolean(msg.mediaExpired)
                   : true,
               rawMsg: cachedMediaUrl ? null : restoredRaw,
               senderJid: msg.senderJid,
