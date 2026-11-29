@@ -2107,9 +2107,38 @@ function resolveQuotedPayload(chatId, quotedMessageId) {
     return { sendOptions: undefined, quotedPreview: null };
   }
 
-  const sendOptions = originalMsg.rawMsg
-    ? { quoted: originalMsg.rawMsg }
-    : undefined;
+  const hasFullRaw = Boolean(
+    originalMsg.rawMsg?.key?.id && originalMsg.rawMsg?.message
+  );
+
+  let quotedWAMessage;
+  if (hasFullRaw) {
+    quotedWAMessage = originalMsg.rawMsg;
+  } else {
+    const quotedKey = {
+      remoteJid: chatId,
+      id: originalMsg.id,
+      fromMe: Boolean(originalMsg.fromMe),
+    };
+    if (chatId.endsWith('@g.us') && !originalMsg.fromMe && originalMsg.senderJid) {
+      quotedKey.participant = originalMsg.senderJid;
+    }
+    const quotedContent =
+      originalMsg.type === 'image'
+        ? { imageMessage: { caption: originalMsg.text || '' } }
+        : originalMsg.type === 'video'
+          ? { videoMessage: { caption: originalMsg.text || '' } }
+          : originalMsg.type === 'audio'
+            ? { audioMessage: { ptt: true } }
+            : { conversation: originalMsg.text || ' ' };
+    quotedWAMessage = { key: quotedKey, message: quotedContent };
+  }
+
+  console.log(
+    `[REPLY] chat=${chatId} quotedId=${originalMsg.id} hasRaw=${hasFullRaw}`
+  );
+
+  const sendOptions = { quoted: quotedWAMessage };
 
   const typeLabels = {
     image: '📷 Imagen',
